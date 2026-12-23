@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "repo": "owner/repo",
+  "defaultBranch": "main",
+  "sharedPaths": [],
+  "exemptBranches": ["automation/*", "dependabot/*", "renovate/*"],
+  "identities": {
+    "buildersSlug": "circuit-builders",
+    "verifierSlug": "circuit-verifier",
+    "verifierBotId": 123456789,
+    "approverIds": [12345678]
+  },
+  "queue": {
+    "mergeLabel": "merge-queue",
+    "blockedLabel": "merge-queue-blocked",
+    "reverifyLabel": "reverify",
+    "stallLabel": "merge-queue-stalled",
+    "requiredChecks": ["ci-gate"],
+    "queueOnlyChecks": [],
+    "checkWorkflows": {
+      "ci-gate": ".github/workflows/ci.yml"
+    }
+  },
+  "delivery": {
+    "surfaces": {
+      "web/": ["web"],
+      "server/": ["server"]
+    },
+    "releaseIssue": null
+  },
+  "prompts": {
+    "mode": "advisory",
+    "effectiveAt": "2026-12-23T00:00:00Z"
+  }
+}

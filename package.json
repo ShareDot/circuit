@@ -1,0 +1,22 @@
+{
+  "name": "@sharedot/circuit",
+  "version": "0.1.0",
+  "description": "Portable, repository-agnostic autonomous software factory (Coordination, Verifier, DIY Merge Queue, Delivery Records)",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "circuit": "./bin/circuit.mjs"
+  },
+  "exports": {
+    "./config": "./src/config.mjs",
+    "./coordination": "./src/coordination/state.mjs",
+    "./merge-queue": "./src/merge-queue/index.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "check-coupling": "node scripts/check-no-repo-coupling.mjs"
+  }
+}
