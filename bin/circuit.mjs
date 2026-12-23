@@ -38,15 +38,44 @@ export function canonicalPath(path, repoRoot = root) {
   }
   return normalized;
 }
-const usage = `Circuit (Node 22+): circuit <command> [input.json]\nCommands: status [--json], check-prs [--json] [--exclude-branch <branch>] <path...>, sync, init <existing-radar-number>; claim [--dry-run] <input.json>; heartbeat, release, handoff, resume <input.json>; latest|project <role> <slice>; activate <coordination-head>.\nConfigure target repository in circuit.config.json or CIRCUIT_REPO=owner/repo.`;
+const usage = `Circuit (Node 22+): circuit <command> [args]
+Commands:
+  status [--json]
+  doctor [--auth] [--json] [--repo <owner/repo>]
+  my-prs [--json|--markdown] [--role <role>] [--branch <branch>] [--all]
+  reap-report [--json|--markdown] [--stale-hours <n>]
+  check-prs [--json] [--exclude-branch <branch>] <path...>
+  sync | init <existing-radar-number> | activate <coordination-head>
+  claim [--dry-run] <input.json> | heartbeat | release | handoff | resume <input.json>
+  latest|project <role> <slice>
+Configure target repository in circuit.config.json or CIRCUIT_REPO=owner/repo.`;
 
 export async function run(argv, { api = null, cwd = process.cwd(), output = console.log } = {}) {
   const [command, arg] = argv;
-  if (!command || command === '--help') { output(usage); return; }
+  if (!command || command === '--help' || command === '-h') { output(usage); return; }
+  if (command === 'doctor') {
+    const { runDoctor } = await import('../src/tools/doctor.mjs');
+    const res = await runDoctor(argv.slice(1), { cwd });
+    if (res.exitCode) process.exitCode = res.exitCode;
+    return;
+  }
+  if (command === 'my-prs') {
+    const { runCli } = await import('../src/tools/my-prs.mjs');
+    const code = await runCli(argv.slice(1));
+    if (code) process.exitCode = code;
+    return;
+  }
+  if (command === 'reap-report') {
+    const { runCli } = await import('../src/tools/reap-report.mjs');
+    const code = runCli(argv.slice(1));
+    if (code) process.exitCode = code;
+    return;
+  }
   const cfg = loadConfig({ cwd });
   const repo = cfg.repo;
   if (!api) need(repo, 'Set repo in circuit.config.json or CIRCUIT_REPO=owner/repo');
-  const store = new Store(api ?? github(repo));
+  const gh = api ?? github(repo);
+  const store = new Store(gh);
   const canonical = (ref) => `https://github.com/${repo || 'owner/repo'}/blob/${ref}/state.json`;
   const at = execFileSync('date', ['-u', '+%Y-%m-%dT%H:%M:%SZ'], { encoding: 'utf8' }).trim();
   if (command === 'status') { const value = await store.read(); output(arg === '--json' ? JSON.stringify(value, null, 2) : radar(value.state, at, canonical(value.head))); return; }
@@ -63,7 +92,7 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     need(rawPaths.length > 0, usage);
     const repoRoot = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
     const paths = rawPaths.map((p) => canonicalPath(p, repoRoot));
-    const openPrOverlaps = await findOpenPrOverlaps(api, paths, { excludeBranch });
+    const openPrOverlaps = await findOpenPrOverlaps(gh, paths, { excludeBranch });
     const ok = openPrOverlaps.length === 0;
     if (json) output(JSON.stringify({ ok, paths, excludeBranch: excludeBranch ?? null, openPrOverlaps }, null, 2));
     else if (ok) output(`No open PR overlaps for ${paths.join(', ')}.`);
@@ -75,14 +104,14 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
   if (command === 'activate') { const value = await activate(store, arg); output(JSON.stringify({ committed: true, version: value.state.version, canonical: canonical(value.head) })); return; }
   if (command === 'latest' || command === 'project') {
     const value = await store.read(), artifact = artifactAt(value.state, arg, argv[2]);
-    output(JSON.stringify(command === 'project' ? { handoff: artifact ? await project(api, artifact) : null } : { canonical: canonical(value.head), artifact, historical: !value.state.claims.some((c) => c.handoffId === artifact?.id && key(c) === `${arg}/${argv[2]}`) }, null, 2)); return;
+    output(JSON.stringify(command === 'project' ? { handoff: artifact ? await project(gh, artifact) : null } : { canonical: canonical(value.head), artifact, historical: !value.state.claims.some((c) => c.handoffId === artifact?.id && key(c) === `${arg}/${argv[2]}`) }, null, 2)); return;
   }
   if (command === 'init') {
     let registered;
     try { registered = await store.read(); } catch (e) { if (e.status !== 404) throw e; }
     const number = registered?.state.radarIssue ?? Number(arg);
     need(Number.isSafeInteger(number) && number > 0, 'init needs an existing marked radar issue number');
-    const issue = await api('GET', `issues/${number}`);
+    const issue = await gh('GET', `issues/${number}`);
     need(!issue.pull_request && issue.body?.startsWith('<!-- circuit:radar v1 -->'), 'refusing an unrelated radar issue');
     if (!registered) await store.init(emptyState(number, ATOMIC_VERSION));
     await syncRadar(store, (s) => radar(s, at, canonical(store.ref))); output(`Radar ready: ${issue.html_url}; a maintainer can pin it.`); return;
@@ -107,7 +136,7 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     let claimError = null;
     try { change(state, 'claim', payload, at, randomUUID()); }
     catch (error) { claimError = error.message; }
-    const openPrOverlaps = await findOpenPrOverlaps(api, payload.paths, { excludeBranch: payload.branch });
+    const openPrOverlaps = await findOpenPrOverlaps(gh, payload.paths, { excludeBranch: payload.branch });
     const ok = !claimError && openPrOverlaps.length === 0;
     output(JSON.stringify({ dryRun: true, ok, branch: payload.branch, paths: payload.paths, claimError, openPrOverlaps }, null, 2));
     need(ok, claimError || `open PR overlap: ${openPrOverlaps.map((p) => `#${p.number} (${p.branch})`).join(', ')}`);

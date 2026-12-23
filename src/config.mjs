@@ -80,12 +80,19 @@ export function loadConfig({ cwd = process.cwd(), configPath = null, env = proce
     ? raw.identities.approverIds.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0)
     : [];
 
+  const envSharedPaths = String(env.CIRCUIT_SHARED_PATHS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   return {
     version: raw.version ?? DEFAULT_CONFIG.version,
     configPath: file,
     repo,
     defaultBranch: String(env.MERGE_QUEUE_BASE_BRANCH || raw.defaultBranch || DEFAULT_CONFIG.defaultBranch),
-    sharedPaths: Array.isArray(raw.sharedPaths) ? [...raw.sharedPaths] : [...DEFAULT_CONFIG.sharedPaths],
+    sharedPaths: envSharedPaths.length
+      ? envSharedPaths
+      : (Array.isArray(raw.sharedPaths) ? [...raw.sharedPaths] : [...DEFAULT_CONFIG.sharedPaths]),
     exemptBranches: Array.isArray(raw.exemptBranches) ? [...raw.exemptBranches] : [...DEFAULT_CONFIG.exemptBranches],
     identities: {
       buildersSlug: String(raw.identities?.buildersSlug || DEFAULT_CONFIG.identities.buildersSlug),
