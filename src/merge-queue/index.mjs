@@ -1852,7 +1852,7 @@ async function resolveActorId(api) {
     // GitHub App installation tokens cannot call GET /user (HTTP 403); resolve `<buildersSlug>[bot]` instead.
     const slug = CIRCUIT_CONFIG.identities?.buildersSlug;
     if (!slug) throw error;
-    const bot = (await api.request('GET', `/users/${encodeURIComponent(`${slug}[bot]`)}`)).data;
+    const bot = (await api.request('GET', `${api.baseUrl}/users/${encodeURIComponent(`${slug}[bot]`)}`)).data;
     if (bot?.id) return bot.id;
     throw error;
   }
