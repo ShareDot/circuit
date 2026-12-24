@@ -228,10 +228,20 @@ export function isolatedCliEnv(env = process.env, workDir = tmpdir()) {
     TMPDIR: workDir,
     LANG: env.LANG || 'C.UTF-8',
   };
-  if (env.CODEX_HOME) safe.CODEX_HOME = env.CODEX_HOME;
-  if (env.XDG_CONFIG_HOME) safe.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
-  if (env.XDG_CACHE_HOME) safe.XDG_CACHE_HOME = env.XDG_CACHE_HOME;
+  for (const key of ['USER', 'LOGNAME', 'SHELL', 'CODEX_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME']) {
+    if (env[key]) safe[key] = env[key];
+  }
   return safe;
+}
+
+function runCliSubprocess(execImpl, executable, args, options) {
+  try {
+    return execImpl(executable, args, options);
+  } catch (err) {
+    if (err?.code === 'ENOENT') throw err;
+    const detail = [String(err?.stderr ?? '').trim(), String(err?.stdout ?? '').trim()].filter(Boolean).join('\n');
+    throw new Error(`${path.basename(executable)} failed (exit ${err?.status ?? 'unknown'}): ${detail || err.message}`);
+  }
 }
 
 /** Run Codex CLI (`codex exec`) in an isolated read-only temp directory using the user's Codex subscription. */
@@ -254,7 +264,7 @@ export function callCodexCli({ prompt, model = '', executable = 'codex', env = p
     if (model) args.push('--model', model);
     args.push('-');
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
-    const stdout = execImpl(executable, args, {
+    const stdout = runCliSubprocess(execImpl, executable, args, {
       cwd: dir,
       env: isolatedCliEnv(env, dir),
       input: fullPrompt,
@@ -274,10 +284,10 @@ export function callCodexCli({ prompt, model = '', executable = 'codex', env = p
 export function callClaudeCli({ prompt, model = '', executable = 'claude', env = process.env, execImpl = execFileSync }) {
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-claude-'));
   try {
-    const args = ['-p', '--output-format', 'text', '--tools', ''];
+    const args = ['-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
     if (model) args.push('--model', model);
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
-    const stdout = execImpl(executable, args, {
+    const stdout = runCliSubprocess(execImpl, executable, args, {
       cwd: dir,
       env: isolatedCliEnv(env, dir),
       input: fullPrompt,
@@ -298,7 +308,7 @@ export function callAntigravityCli({ prompt, model = '', executable = 'agy', env
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
     const args = ['-p', fullPrompt, '--output-format', 'text', '--mode', 'plan', '--sandbox'];
     if (model) args.push('--model', model);
-    const stdout = execImpl(executable, args, {
+    const stdout = runCliSubprocess(execImpl, executable, args, {
       cwd: dir,
       env: isolatedCliEnv(env, dir),
       encoding: 'utf8',
