@@ -16,6 +16,11 @@ on:
         required: false
         default: circuit-verifier
         type: string
+      circuit_ref:
+        description: Ref of ShareDot/circuit to run
+        required: false
+        default: main
+        type: string
       provider:
         description: LLM provider override (anthropic or openai)
         required: false
@@ -42,6 +47,8 @@ on:
         required: false
       OPENAI_API_KEY:
         required: false
+      CIRCUIT_RUNTIME_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -55,6 +62,15 @@ jobs:
       - name: Checkout default branch (read-only config)
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
+
+      - name: Checkout Circuit runtime
+        uses: actions/checkout@v4
+        with:
+          repository: ShareDot/circuit
+          ref: ${{ inputs.circuit_ref }}
+          path: .circuit-runtime
+          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || github.token }}
           persist-credentials: false
 
       - name: Setup Node 22
@@ -72,4 +88,4 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CIRCUIT_VERIFIER_PROVIDER: ${{ inputs.provider }}
           CIRCUIT_VERIFIER_MODEL: ${{ inputs.model }}
-        run: node node_modules/@sharedot/circuit/src/verifier/review-api.mjs "${{ inputs.pr_number }}"
+        run: node .circuit-runtime/src/verifier/review-api.mjs "${{ inputs.pr_number }}"

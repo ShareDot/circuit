@@ -10,6 +10,11 @@ on:
         required: false
         default: circuit-queue
         type: string
+      circuit_ref:
+        description: Ref of ShareDot/circuit to run
+        required: false
+        default: main
+        type: string
       runs_on:
         description: Runner label (ubuntu-latest or self-hosted)
         required: false
@@ -22,6 +27,8 @@ on:
         required: true
       CIRCUIT_BUILDERS_APP_KEY_PEM:
         required: true
+      CIRCUIT_RUNTIME_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -41,6 +48,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Checkout Circuit runtime
+        uses: actions/checkout@v4
+        with:
+          repository: ShareDot/circuit
+          ref: ${{ inputs.circuit_ref }}
+          path: .circuit-runtime
+          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || github.token }}
+          persist-credentials: false
+
       - name: Setup Node 22
         uses: actions/setup-node@v4
         with:
@@ -53,5 +69,5 @@ jobs:
           CIRCUIT_BUILDERS_INSTALLATION_ID: ${{ secrets.CIRCUIT_BUILDERS_INSTALLATION_ID }}
           CIRCUIT_BUILDERS_APP_KEY_PEM: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}
         run: |
-          node node_modules/@sharedot/circuit/bin/circuit-token.mjs builders -- \
-            node node_modules/@sharedot/circuit/src/merge-queue/index.mjs
+          node .circuit-runtime/bin/circuit-token.mjs builders -- \
+            node .circuit-runtime/src/merge-queue/index.mjs
