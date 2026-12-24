@@ -218,6 +218,6 @@ export async function runCli(argv, deps = {}) {
   return 0;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.realpathSync(fileURLToPath(import.meta.url)) === fs.realpathSync(process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

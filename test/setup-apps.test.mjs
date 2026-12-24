@@ -76,3 +76,21 @@ test('renderManifestFormHtml escapes manifest JSON and runCli --print-manifests 
   assert.equal(parsed.builders.name, 'demo-builders');
   assert.equal(parsed.verifier.name, 'demo-verifier');
 });
+
+test('bin/circuit.mjs runs setup-apps when invoked through a symlinked path', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'circuit-symlink-'));
+  try {
+    const link = path.join(dir, 'circuit-link.mjs');
+    fs.symlinkSync(path.resolve('bin/circuit.mjs'), link);
+    const out = execFileSync(process.execPath, [link, 'setup-apps', '--print-manifests', '--prefix', 'sym'], { encoding: 'utf8' });
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.builders.name, 'sym-builders');
+    assert.equal(parsed.verifier.name, 'sym-verifier');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

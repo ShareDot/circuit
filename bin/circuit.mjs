@@ -165,6 +165,6 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
   output(JSON.stringify({ committed: true, canonical: canonical(result.head), claim: current ?? null, artifact: result.artifact, checkout: result.checkout, handoff, receipt: receiptStatus, radar: projection }, null, 2));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   run(process.argv.slice(2)).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }

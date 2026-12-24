@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Local environment and Circuit health check CLI (`circuit doctor`).
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadConfig } from '../config.mjs';
@@ -147,6 +147,6 @@ export async function runDoctor(argv = [], deps = {}) {
   return { ok, exitCode: ok ? 0 : 1, checks };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) {
   process.exitCode = (await runDoctor(process.argv.slice(2))).exitCode;
 }
