@@ -50,7 +50,6 @@ jobs:
 
       - name: Mint read-only token for private Circuit runtime (if installed on ShareDot/circuit)
         id: runtime_token
-        if: ${{ !secrets.CIRCUIT_RUNTIME_TOKEN }}
         continue-on-error: true
         uses: actions/create-github-app-token@v1
         with:
