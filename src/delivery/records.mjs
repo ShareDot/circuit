@@ -43,16 +43,22 @@ export function buildDeliveryRecord({
 }) {
   const trustedComments = (Array.isArray(comments) ? comments : [])
     .filter((c) => verifierBotId == null || c?.user?.id === verifierBotId)
-    .sort((a, b) => String(a?.created_at || '').localeCompare(String(b?.created_at || '')));
+    .sort((a, b) =>
+      String(a?.created_at || a?.submitted_at || '').localeCompare(String(b?.created_at || b?.submitted_at || '')));
 
   const verdicts = [];
+  const seen = new Set();
   for (const c of trustedComments) {
-    for (const v of verdictsIn(pr.number, [c.body ?? ''])) {
+    const body = String(c?.body ?? '').trim();
+    for (const v of verdictsIn(pr.number, [body])) {
       if (v.verdict === 'INCOMPLETE') continue;
+      const dedupeKey = `${v.head}:${v.verdict}:${body}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       verdicts.push({
         verdict: v.verdict,
         head: v.head,
-        at: c.created_at ?? null,
+        at: c.created_at ?? c.submitted_at ?? null,
       });
     }
   }

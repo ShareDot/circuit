@@ -171,7 +171,12 @@ export async function runCli(argv, deps = {}) {
   try {
     const state = deps.loadState ? await deps.loadState(opts.repo) : (await new Store(github(opts.repo)).read()).state;
     const openPrs = deps.loadOpenPrs ? await deps.loadOpenPrs(opts.repo) : ghSlurp(`repos/${opts.repo}/pulls?state=open&per_page=100`);
-    const loadComments = deps.loadComments ?? ((repo, prNum) => ghSlurp(`repos/${repo}/issues/${prNum}/comments?per_page=100`));
+    const loadComments = deps.loadComments ?? ((repo, prNum) => {
+      const comments = ghSlurp(`repos/${repo}/issues/${prNum}/comments?per_page=100`);
+      const reviews = ghSlurp(`repos/${repo}/pulls/${prNum}/reviews?per_page=100`);
+      return [...comments, ...reviews].sort((a, b) =>
+        String(a?.created_at || a?.submitted_at || '').localeCompare(String(b?.created_at || b?.submitted_at || '')));
+    });
     const verifierBotId = deps.verifierBotId ?? cfg.identities.verifierBotId;
     const preview = buildMyPrStatus({ claims: state?.claims, openPrs, role: opts.role, branches, all: opts.all, repo: opts.repo, verifierBotId });
     const commentsByPr = {};

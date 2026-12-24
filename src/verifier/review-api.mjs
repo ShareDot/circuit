@@ -422,17 +422,22 @@ export async function verifyPullRequest({
   const headSha = pr.head?.sha;
   if (!headSha) throw new Error(`PR #${prNumber} is missing head.sha`);
 
-  const [files, checkRunsRes, comments] = await Promise.all([
+  const [files, checkRunsRes, comments, reviews] = await Promise.all([
     gh.paginate(`/pulls/${prNumber}/files`),
     gh.request('GET', `/commits/${headSha}/check-runs`).catch(() => ({ check_runs: [] })),
     gh.paginate(`/issues/${prNumber}/comments`).catch(() => []),
+    gh.paginate(`/pulls/${prNumber}/reviews`).catch(() => []),
   ]);
 
-  const priorRounds = comments
-    .filter((c) => verifierBotId == null || c?.user?.id === verifierBotId)
-    .flatMap((c) => verdictsIn(prNumber, [c.body ?? '']))
-    .filter((v) => v.verdict !== 'INCOMPLETE').length;
-  const round = priorRounds + 1;
+  const seenVerdicts = new Set();
+  for (const entry of [...reviews, ...comments]) {
+    if (verifierBotId != null && entry?.user?.id !== verifierBotId) continue;
+    for (const v of verdictsIn(prNumber, [entry?.body ?? ''])) {
+      if (v.verdict === 'INCOMPLETE') continue;
+      seenVerdicts.add(`${v.head}:${v.verdict}:${String(entry?.body ?? '').trim()}`);
+    }
+  }
+  const round = seenVerdicts.size + 1;
 
   const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
   const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
@@ -454,17 +459,14 @@ export async function verifyPullRequest({
       description: result.summary.slice(0, 140),
     });
 
-    // 2. Canonical issue comment carrying the VERIFY header (read by my-prs, delivery-records, and round counter).
-    await gh.request('POST', `/issues/${prNumber}/comments`, { body });
-
-    // 3. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the VERIFY header.
+    // 2. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the canonical VERIFY header (single timeline entry).
     await gh.request('POST', `/pulls/${prNumber}/reviews`, {
       commit_id: headSha,
       event: result.verdict === 'PASS' ? 'APPROVE' : 'REQUEST_CHANGES',
       body,
     });
 
-    // 4. Completed check run (`verifier`) for GitHub UI visibility.
+    // 3. Completed check run (`verifier`) for GitHub UI visibility.
     await gh.request('POST', '/check-runs', {
       name: 'verifier',
       head_sha: headSha,

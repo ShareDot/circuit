@@ -135,6 +135,9 @@ test('verifyPullRequest posts verify status, PR review, and verifier check run e
       return { ok: true, status: 200, json: async () => ({ check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }) };
     }
     if (url.includes('/issues/42/comments')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    }
+    if (url.includes('/pulls/42/reviews') && method === 'GET') {
       return { ok: true, status: 200, headers: new Headers(), json: async () => [{ user: { id: 424242 }, body: 'VERIFY #42 1111111: FAIL' }] };
     }
     if (url === 'https://api.anthropic.com/v1/messages') {
@@ -162,8 +165,9 @@ test('verifyPullRequest posts verify status, PR review, and verifier check run e
   const checkCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/check-runs'));
   assert.equal(statusCall.body.context, 'verify');
   assert.equal(statusCall.body.state, 'success');
-  assert.match(commentCall.body.body, /^VERIFY #42 abcdef1: PASS/);
+  assert.equal(commentCall, undefined);
   assert.equal(reviewCall.body.event, 'APPROVE');
+  assert.match(reviewCall.body.body, /^VERIFY #42 abcdef1: PASS/);
   assert.equal(checkCall.body.name, 'verifier');
   assert.equal(checkCall.body.conclusion, 'success');
 
