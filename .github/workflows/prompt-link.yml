@@ -1,0 +1,68 @@
+name: Circuit Prompt Link (Reusable)
+
+# Evaluates open PRs against canonical `circuit:prompt v1` records on their linked
+# issues (`Part of #<issue>[, slice #<n>]`) and posts a report-only `prompt-link (#<pr>)`
+# commit status on each PR head.
+on:
+  workflow_call:
+    inputs:
+      circuit_ref:
+        description: Ref of ShareDot/circuit to run
+        required: false
+        default: main
+        type: string
+      runs_on:
+        description: Runner label (ubuntu-latest or self-hosted)
+        required: false
+        default: ubuntu-latest
+        type: string
+      effective_at:
+        description: Optional ISO UTC cutoff override (otherwise reads circuit.config.json prompts.effectiveAt or .github/prompt-link.json)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+
+concurrency:
+  group: circuit-prompt-link-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  prompt-link:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout Circuit runtime
+        uses: actions/checkout@v4
+        with:
+          repository: ShareDot/circuit
+          ref: ${{ inputs.circuit_ref }}
+          path: .circuit-runtime
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run prompt-link check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CIRCUIT_REPO: ${{ github.repository }}
+          EFFECTIVE_AT: ${{ inputs.effective_at }}
+        run: |
+          if [ -n "$EFFECTIVE_AT" ]; then
+            node .circuit-runtime/src/prompts/link.mjs --effective-at "$EFFECTIVE_AT"
+          else
+            node .circuit-runtime/src/prompts/link.mjs
+          fi

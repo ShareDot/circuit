@@ -3,6 +3,7 @@
 // and surface mapping (configured via `circuit.config.json`).
 import { verdictsIn } from '../lib/verify-pr-history.mjs';
 import { globToRegExp } from '../tools/pr-size-and-areas.mjs';
+import { parseRecord, trusted } from '../prompts/record.mjs';
 
 export const DELIVERY_SCHEMA = 'delivery-v1';
 
@@ -31,12 +32,51 @@ export function classifySurfaces(files, surfaceGlobs = {}) {
   return matched.sort();
 }
 
+/** Extract prompt lineage (`prompt_origin` and `prompt_records`) from trusted issue comments and optional claim origin. */
+export function extractPromptLineage({ issueComments = [], claimOrigin = null, buildersSlug = 'circuit-builders' } = {}) {
+  const records = [];
+  const seen = new Set();
+  const sorted = (Array.isArray(issueComments) ? issueComments : [])
+    .filter((c) => trusted(c, buildersSlug))
+    .sort((a, b) => String(a?.created_at || '').localeCompare(String(b?.created_at || '')));
+
+  for (const comment of sorted) {
+    const parsed = parseRecord(comment?.body);
+    if (!parsed) continue;
+    const url = comment?.html_url ?? null;
+    const dedupeKey = `${parsed.id}:${url ?? ''}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    records.push({
+      id: parsed.id,
+      kind: parsed.kind,
+      url,
+      origin: parsed.origin ?? null,
+      text: parsed.text ?? 'full',
+      ...(parsed.status ? { status: parsed.status } : {}),
+    });
+  }
+
+  const dispatchWithOrigin = records.find((r) => r.kind === 'dispatch' && r.origin);
+  const initial = records.find((r) => r.kind === 'initial' && r.status !== 'not-found');
+  const promptOrigin = claimOrigin
+    || dispatchWithOrigin?.origin
+    || initial?.origin
+    || initial?.url
+    || null;
+
+  return { prompt_origin: promptOrigin, prompt_records: records };
+}
+
 /** Build a canonical `delivery-v1` record for a single PR from GitHub REST payloads. */
 export function buildDeliveryRecord({
   repo,
   pr,
   files = [],
   comments = [],
+  issueComments = [],
+  claimOrigin = null,
+  buildersSlug = 'circuit-builders',
   verifierBotId = null,
   surfaceGlobs = {},
   regressions = [],
@@ -72,6 +112,7 @@ export function buildDeliveryRecord({
   const filenames = files.map((f) => (typeof f === 'string' ? f : f.filename)).filter(Boolean);
   const additions = Number.isFinite(pr.additions) ? pr.additions : files.reduce((s, f) => s + (f.additions || 0), 0);
   const deletions = Number.isFinite(pr.deletions) ? pr.deletions : files.reduce((s, f) => s + (f.deletions || 0), 0);
+  const promptLineage = extractPromptLineage({ issueComments, claimOrigin, buildersSlug });
 
   return {
     schema: DELIVERY_SCHEMA,
@@ -88,6 +129,8 @@ export function buildDeliveryRecord({
     closed_at: pr.closed_at ?? null,
     time_to_merge_s: timeToMergeSeconds,
     linked_issues: extractLinkedIssues(pr.body),
+    prompt_origin: promptLineage.prompt_origin,
+    prompt_records: promptLineage.prompt_records,
     surfaces: classifySurfaces(filenames, surfaceGlobs),
     changed_files: filenames.length || pr.changed_files || 0,
     additions,

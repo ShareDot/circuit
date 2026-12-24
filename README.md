@@ -137,6 +137,8 @@ Switch `CIRCUIT_VERIFIER_PROVIDER` between `codex-cli`, `claude-cli`, and `antig
 | `circuit release <claim.json>` | Release claimed paths after merge/close |
 | `circuit my-prs [--markdown] [--all]` | Show open PRs, Verifier verdicts, and merge-queue state |
 | `circuit reap-report [--markdown]` | Report-only audit of claims whose PRs have merged or closed |
+| `circuit prompt record --issue <n> --kind <k> --file <f>` | Idempotently record a canonical `circuit:prompt v1` comment on an issue |
+| `circuit prompt-link [--effective-at <iso>]` | Evaluate open PRs against issue prompt records and post `prompt-link` statuses |
 | `circuit doctor [--auth]` | Verify Node 22+, Git, `gh`, worktree, pre-push hook, and active-state |
 | `circuit setup-apps [--org <org>] [--print-manifests]` | Local GitHub App Manifest wizard for `builders` + `verifier` Apps |
 | `circuit-token <builders\|verifier> -- <cmd>` | Run a command with a short-lived scoped GitHub App token (never prints tokens) |
@@ -148,6 +150,7 @@ Switch `CIRCUIT_VERIFIER_PROVIDER` between `codex-cli`, `claude-cli`, and `antig
 - [`docs/circuit/COORDINATION.md`](./docs/circuit/COORDINATION.md) — CAS claims, shared paths, Radar, and handoffs
 - [`docs/circuit/IDENTITY.md`](./docs/circuit/IDENTITY.md) — Two-App trust boundary and pluggable `TokenProvider`
 - [`docs/circuit/MERGE_QUEUE.md`](./docs/circuit/MERGE_QUEUE.md) — Human enrollment, growth cap, and delivery records
+- [`docs/circuit/PROMPT_RECORDS.md`](./docs/circuit/PROMPT_RECORDS.md) — Canonical issue prompt records, claim `origin`/`sessionId` lineage, and `prompt-link`
 
 ## Development
 

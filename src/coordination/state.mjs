@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isSharedPath } from './shared-paths.mjs';
+import { PERMALINK } from '../prompts/record.mjs';
 
 export const need = (ok, message) => { if (!ok) throw new Error(message); };
 export const slug = (s) => typeof s === 'string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(s);
@@ -45,13 +46,15 @@ export function validate(state) {
     need(line(c.branch) && line(c.generation) && Number.isSafeInteger(c.issue) && c.issue > 0, 'invalid claim identity');
     need(['active', 'paused'].includes(c.status) && Number.isFinite(Date.parse(c.updatedAt)), 'invalid claim status');
     need(Array.isArray(c.paths) && c.paths.length <= 32, 'invalid claim paths'); c.paths.forEach(pathClaim);
+    if (c.origin !== undefined) need(typeof c.origin === 'string' && PERMALINK.test(c.origin), 'invalid claim prompt origin permalink');
+    if (c.sessionId !== undefined) need(line(c.sessionId) && c.sessionId.length <= 160, 'invalid claim sessionId');
     if (state.version === ATOMIC_VERSION) need(!c.pendingHandoff && !c.handoff && (c.status === 'paused') === Boolean(c.handoffId), 'v8 ownership requires canonical handoff pointers');
     if (c.handoffId) { const a = state.handoffs?.[key(c)]; need(c.status === 'paused' && a?.id === c.handoffId && a.generation === c.generation && a.branch === c.branch && a.issue === c.issue && JSON.stringify(a.paths) === JSON.stringify(c.paths), 'paused claim differs from its canonical artifact'); }
   }
   return state;
 }
 export const emptyState = (radarIssue, version = 1) => ({ version, revision: 0, radarIssue, claims: [], applied: [], ...(version === ATOMIC_VERSION ? { handoffs: {} } : {}) });
-export function change(state, action, input, now, generation = randomUUID()) {
+export function change(state, action, input, now, generation = randomUUID(), { requireOrigin = false, repo = '' } = {}) {
   validate(state);
   need(slug(input.role) && slug(input.slice) && Number.isFinite(Date.parse(now)), 'invalid role, slice or time');
   const next = structuredClone(state), index = next.claims.findIndex((c) => key(c) === key(input)), current = next.claims[index];
@@ -60,12 +63,21 @@ export function change(state, action, input, now, generation = randomUUID()) {
     const paths = [...new Set((input.paths ?? []).map(pathClaim))];
     need(!input.role.startsWith('builder-') || paths.length > 0, 'builders must claim their files');
     need(paths.length <= 32 && line(input.branch) && Number.isSafeInteger(input.issue) && input.issue > 0, 'invalid branch, issue or paths');
+    if (requireOrigin) need(typeof input.origin === 'string' && PERMALINK.test(input.origin), 'claim requires a valid prompt origin permalink (prompts.mode=required)');
+    if (input.origin !== undefined) {
+      need(typeof input.origin === 'string' && PERMALINK.test(input.origin), 'invalid claim prompt origin permalink');
+      if (repo) need(PERMALINK.exec(input.origin)[1].toLowerCase() === repo.toLowerCase(), `claim prompt origin is not in ${repo}`);
+    }
+    if (input.sessionId !== undefined) need(line(input.sessionId) && input.sessionId.length <= 160, 'invalid claim sessionId');
     for (const c of next.claims) {
       // Two claims may name a shared path exactly (#4351); a directory that holds it stays exclusive.
       need(!paths.some((p) => c.paths.some((q) => overlaps(p, q) && !(p === q && isSharedPath(p)))), `paths overlap ${key(c)} (${c.status}); ask its owner`);
       need(!paths.length || !c.paths.length || input.branch !== c.branch, `branch is owned by ${key(c)}`);
     }
-    next.claims.push({ role: input.role, slice: input.slice, ...runtime(input), paths, issue: input.issue, branch: input.branch, generation, status: 'active', updatedAt: now });
+    const claimRecord = { role: input.role, slice: input.slice, ...runtime(input), paths, issue: input.issue, branch: input.branch, generation, status: 'active', updatedAt: now };
+    if (input.origin !== undefined) claimRecord.origin = input.origin;
+    if (input.sessionId !== undefined) claimRecord.sessionId = input.sessionId;
+    next.claims.push(claimRecord);
   } else {
     need(current && current.generation === input.generation, 'ownership changed; stale generation refused');
     need(!current.pendingHandoff && (current.status === 'active' || current.handoffId), 'paused or pending legacy handoff; reconcile with the live handoff runtime first');

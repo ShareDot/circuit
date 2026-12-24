@@ -45,6 +45,8 @@ Commands:
   setup-apps [--role builders|verifier|both] [--org <org>] [--print-manifests]
   my-prs [--json|--markdown] [--role <role>] [--branch <branch>] [--all]
   reap-report [--json|--markdown] [--stale-hours <n>]
+  prompt record --issue <n> --kind <kind> [--target <t>]... [--origin <url>] --file <words.md>
+  prompt-link [--effective-at <iso>] [--trial-pr <n>]...
   check-prs [--json] [--exclude-branch <branch>] <path...>
   sync | init <existing-radar-number> | activate <coordination-head>
   claim [--dry-run] <input.json> | heartbeat | release | handoff | resume <input.json>
@@ -75,6 +77,18 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
   if (command === 'reap-report') {
     const { runCli } = await import('../src/tools/reap-report.mjs');
     const code = runCli(argv.slice(1));
+    if (code) process.exitCode = code;
+    return;
+  }
+  if (command === 'prompt') {
+    const { runCli } = await import('../src/prompts/record.mjs');
+    const code = await runCli(argv.slice(1), { cwd, output });
+    if (code) process.exitCode = code;
+    return;
+  }
+  if (command === 'prompt-link') {
+    const { runCli } = await import('../src/prompts/link.mjs');
+    const code = await runCli(argv.slice(1), { cwd, log: output });
     if (code) process.exitCode = code;
     return;
   }
@@ -138,10 +152,11 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     const branch = execFileSync('git', ['-C', cwd, 'symbolic-ref', '--short', 'HEAD'], { encoding: 'utf8' }).trim();
     need(payload.branch === branch, 'claim branch must match this worktree');
   }
+  const claimOpts = { requireOrigin: cfg.prompts.mode === 'required', repo };
   if (dryRun) {
     const { state } = await store.read();
     let claimError = null;
-    try { change(state, 'claim', payload, at, randomUUID()); }
+    try { change(state, 'claim', payload, at, randomUUID(), claimOpts); }
     catch (error) { claimError = error.message; }
     const openPrOverlaps = await findOpenPrOverlaps(gh, payload.paths, { excludeBranch: payload.branch });
     const ok = !claimError && openPrOverlaps.length === 0;
@@ -150,7 +165,7 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     return;
   }
   const generation = randomUUID();
-  const result = ['handoff', 'resume'].includes(command) ? await transition(store, command, payload, at, cwd) : await store.update((s) => change(s, command, payload, at, generation));
+  const result = ['handoff', 'resume'].includes(command) ? await transition(store, command, payload, at, cwd) : await store.update((s) => change(s, command, payload, at, generation, claimOpts));
   const { state } = result;
   const current = state.claims.find((c) => key(c) === key(input));
   // Save the ownership receipt before the optional view update. A view failure
