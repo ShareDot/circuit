@@ -10,7 +10,7 @@ on:
       pr_number:
         description: Pull request number to verify
         required: true
-        type: number
+        type: string
       environment:
         description: Default-branch-restricted GitHub Environment holding verifier secrets
         required: false
@@ -32,9 +32,9 @@ on:
         default: ''
         type: string
       runs_on:
-        description: Runner label string (e.g. ubuntu-latest) or JSON array (e.g. ["self-hosted","macOS"])
+        description: JSON array of runner labels (e.g. ["ubuntu-latest"] or ["self-hosted","macOS"])
         required: false
-        default: ubuntu-latest
+        default: '["ubuntu-latest"]'
         type: string
     secrets:
       CIRCUIT_VERIFIER_APP_ID:
@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
