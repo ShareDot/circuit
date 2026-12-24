@@ -77,6 +77,18 @@ jobs:
         with:
           node-version: 22
 
+      - name: Record human merge-queue approval (on labeled event)
+        if: github.event_name == 'pull_request_target' && github.event.action == 'labeled'
+        env:
+          CIRCUIT_REPO: ${{ github.repository }}
+          GH_CHECKS_TOKEN: ${{ github.token }}
+          CIRCUIT_BUILDERS_APP_ID: ${{ secrets.CIRCUIT_BUILDERS_APP_ID }}
+          CIRCUIT_BUILDERS_INSTALLATION_ID: ${{ secrets.CIRCUIT_BUILDERS_INSTALLATION_ID }}
+          CIRCUIT_BUILDERS_APP_KEY_PEM: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}
+        run: |
+          node .circuit-runtime/bin/circuit-token.mjs builders -- \
+            node .circuit-runtime/src/merge-queue/index.mjs record-approval
+
       - name: Run Circuit Merge Queue
         env:
           CIRCUIT_REPO: ${{ github.repository }}
