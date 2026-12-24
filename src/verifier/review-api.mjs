@@ -9,7 +9,7 @@
 //   - Publishes the verdict (`verify` commit status + PR review + `verifier` check run) using the
 //     dedicated `circuit-verifier` GitHub App token.
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
@@ -290,6 +290,24 @@ export function callClaudeCli({ prompt, model = '', executable = 'claude', env =
   }
 }
 
+/** Resolve a CLI executable from explicit override, PATH, or common macOS/Linux install locations. */
+export function resolveCliExecutable(name, explicit = '', env = process.env, exists = existsSync) {
+  if (explicit) return explicit;
+  const home = env.HOME || '';
+  const pathDirs = String(env.PATH || '').split(path.delimiter).filter(Boolean);
+  const candidates = [
+    ...pathDirs.map((dir) => path.join(dir, name)),
+    `/opt/homebrew/bin/${name}`,
+    `/usr/local/bin/${name}`,
+    ...(home ? [path.join(home, '.local/bin', name), path.join(home, '.npm-global/bin', name)] : []),
+    ...(name === 'codex' ? ['/Applications/Codex.app/Contents/Resources/codex'] : []),
+  ];
+  for (const candidate of candidates) {
+    if (exists(candidate)) return candidate;
+  }
+  return name;
+}
+
 /** Select provider from explicit config (`anthropic`, `openai`, `codex-cli`, `claude-cli`) or available BYOK secret. */
 export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl = fetch, execImpl = execFileSync }) {
   const preferred = String(env.CIRCUIT_VERIFIER_PROVIDER || '').toLowerCase();
@@ -297,22 +315,26 @@ export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl
   const openaiKey = env.OPENAI_API_KEY || '';
 
   if (preferred === 'codex-cli') {
-    return callCodexCli({
-      prompt,
-      model: env.CIRCUIT_VERIFIER_MODEL || '',
-      executable: env.CIRCUIT_CODEX_BIN || 'codex',
-      env,
-      execImpl,
-    });
+    const executable = resolveCliExecutable('codex', env.CIRCUIT_CODEX_BIN || '', env);
+    try {
+      return callCodexCli({ prompt, model: env.CIRCUIT_VERIFIER_MODEL || '', executable, env, execImpl });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new Error(`codex CLI not found (tried "${executable}"). Install Codex CLI or set CIRCUIT_CODEX_BIN=/path/to/codex.`);
+      }
+      throw err;
+    }
   }
   if (preferred === 'claude-cli') {
-    return callClaudeCli({
-      prompt,
-      model: env.CIRCUIT_VERIFIER_MODEL || '',
-      executable: env.CIRCUIT_CLAUDE_BIN || 'claude',
-      env,
-      execImpl,
-    });
+    const executable = resolveCliExecutable('claude', env.CIRCUIT_CLAUDE_BIN || '', env);
+    try {
+      return callClaudeCli({ prompt, model: env.CIRCUIT_VERIFIER_MODEL || '', executable, env, execImpl });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new Error(`claude CLI not found (tried "${executable}"). Install Claude Code CLI or set CIRCUIT_CLAUDE_BIN=/path/to/claude.`);
+      }
+      throw err;
+    }
   }
   if (preferred === 'anthropic' || (!preferred && anthropicKey)) {
     if (!anthropicKey) throw new Error('CIRCUIT_VERIFIER_PROVIDER=anthropic requires ANTHROPIC_API_KEY');
