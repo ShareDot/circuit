@@ -5,6 +5,11 @@ name: Circuit Delivery Records (Reusable)
 on:
   workflow_call:
     inputs:
+      environment:
+        description: Optional GitHub Environment holding runtime checkout credentials (while ShareDot/circuit is private)
+        required: false
+        default: ''
+        type: string
       circuit_ref:
         description: Ref of ShareDot/circuit to run
         required: false
@@ -21,6 +26,10 @@ on:
         default: 50
         type: number
     secrets:
+      CIRCUIT_BUILDERS_APP_ID:
+        required: false
+      CIRCUIT_BUILDERS_APP_KEY_PEM:
+        required: false
       CIRCUIT_RUNTIME_TOKEN:
         required: false
 
@@ -32,6 +41,7 @@ permissions:
 jobs:
   delivery-records:
     runs-on: ${{ inputs.runs_on }}
+    environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
       - name: Checkout default branch
@@ -39,13 +49,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint read-only token for private Circuit runtime (if installed on ShareDot/circuit)
+        id: runtime_token
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CIRCUIT_BUILDERS_APP_ID }}
+          private-key: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}
+          owner: ShareDot
+          repositories: circuit
+
       - name: Checkout Circuit runtime
         uses: actions/checkout@v4
         with:
           repository: ShareDot/circuit
           ref: ${{ inputs.circuit_ref }}
           path: .circuit-runtime
-          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || github.token }}
+          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || steps.runtime_token.outputs.token || github.token }}
           persist-credentials: false
 
       - name: Setup Node 22
