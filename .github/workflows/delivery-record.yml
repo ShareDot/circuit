@@ -1,0 +1,76 @@
+name: Circuit Delivery Records (Reusable)
+
+# Publishes `delivery-v1.jsonl` from merged/open PRs, trusted Verifier verdicts, and
+# configured `delivery.surfaces` in `circuit.config.json`.
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: Runner label (ubuntu-latest or self-hosted)
+        required: false
+        default: ubuntu-latest
+        type: string
+      limit:
+        description: Maximum recent PRs to include
+        required: false
+        default: 50
+        type: number
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  delivery-records:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Generate delivery-v1.jsonl
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CIRCUIT_REPO: ${{ github.repository }}
+          PR_LIMIT: ${{ inputs.limit }}
+        run: |
+          node -e '
+            import fs from "node:fs";
+            import { loadConfig } from "@sharedot/circuit/config";
+            import { buildDeliveryRecord, formatDeliveryJsonl } from "@sharedot/circuit/delivery";
+            import { createGitHubClient } from "@sharedot/circuit/verifier";
+            const cfg = loadConfig();
+            const gh = createGitHubClient({ token: process.env.GH_TOKEN, repo: cfg.repo });
+            const prs = await gh.request("GET", `/pulls?state=all&sort=updated&direction=desc&per_page=${Math.min(100, Number(process.env.PR_LIMIT || 50))}`);
+            const records = [];
+            for (const pr of prs) {
+              const [files, comments] = await Promise.all([
+                gh.paginate(`/pulls/${pr.number}/files`),
+                gh.paginate(`/issues/${pr.number}/comments`),
+              ]);
+              records.push(buildDeliveryRecord({
+                repo: cfg.repo,
+                pr,
+                files,
+                comments,
+                verifierBotId: cfg.identities.verifierBotId,
+                surfaceGlobs: cfg.delivery.surfaces,
+              }));
+            }
+            fs.writeFileSync("delivery-v1.jsonl", formatDeliveryJsonl(records));
+            console.log(`Wrote ${records.length} delivery-v1 records.`);
+          '
+
+      - name: Upload delivery-v1.jsonl artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: circuit-delivery-v1
+          path: delivery-v1.jsonl

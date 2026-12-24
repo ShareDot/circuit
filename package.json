@@ -14,7 +14,10 @@
   "exports": {
     "./config": "./src/config.mjs",
     "./coordination": "./src/coordination/state.mjs",
-    "./merge-queue": "./src/merge-queue/index.mjs"
+    "./merge-queue": "./src/merge-queue/index.mjs",
+    "./delivery": "./src/delivery/records.mjs",
+    "./verifier": "./src/verifier/review-api.mjs",
+    "./auth": "./src/auth/token-provider.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",

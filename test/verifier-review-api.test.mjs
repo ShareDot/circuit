@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildReviewPrompt,
+  formatVerdictBody,
+  invokeReviewerModel,
+  parseVerdictJson,
+  verifyPullRequest,
+} from '../src/verifier/review-api.mjs';
+
+const HEAD_SHA = 'abcdef1234567890abcdef1234567890abcdef12';
+
+test('buildReviewPrompt includes metadata, CI checks, and enforces maxDiffChars budget', () => {
+  const prompt = buildReviewPrompt({
+    pr: { number: 12, title: 'feat: add queue', body: 'Part of #5', base: { ref: 'main' }, head: { ref: 'feat/q', sha: HEAD_SHA }, additions: 10, deletions: 2 },
+    files: [
+      { filename: 'src/a.mjs', status: 'modified', additions: 5, deletions: 1, patch: '+const a = 1;' },
+      { filename: 'src/huge.mjs', status: 'added', additions: 500, deletions: 0, patch: 'x'.repeat(2000) },
+    ],
+    checkRuns: [{ name: 'CI / test', status: 'completed', conclusion: 'success' }],
+    maxDiffChars: 200,
+  });
+  assert.match(prompt, /PR #12: feat: add queue/);
+  assert.match(prompt, /CI \/ test: status=completed, conclusion=success/);
+  assert.match(prompt, /src\/a\.mjs/);
+  assert.match(prompt, /1 additional file patch\(es\) omitted/);
+});
+
+test('parseVerdictJson validates PASS, FAIL, fenced JSON, and fails closed when PASS includes blockers', () => {
+  const pass = parseVerdictJson('```json\n{"verdict":"PASS","summary":"Looks solid.","blockers":[],"notes":["Nit"]}\n```');
+  assert.equal(pass.verdict, 'PASS');
+  assert.deepEqual(pass.notes, ['Nit']);
+
+  const failClosed = parseVerdictJson('{"verdict":"PASS","summary":"Mostly ok","blockers":["SQL injection in src/db.mjs"]}');
+  assert.equal(failClosed.verdict, 'FAIL');
+  assert.equal(failClosed.blockers.length, 1);
+
+  assert.throws(() => parseVerdictJson('not json'), /non-JSON/);
+  assert.throws(() => parseVerdictJson('{"verdict":"MAYBE"}'), /invalid verdict/);
+});
+
+test('invokeReviewerModel routes to Anthropic or OpenAI based on BYOK env keys and fails closed when missing', async () => {
+  await assert.rejects(() => invokeReviewerModel({ prompt: 'hi', env: {} }), /No Verifier API key/);
+
+  const anth = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://api.anthropic.com/v1/messages');
+      assert.equal(init.headers['x-api-key'], 'sk-ant-test');
+      return { ok: true, json: async () => ({ content: [{ type: 'text', text: '{"verdict":"PASS","summary":"OK","blockers":[]}' }] }) };
+    },
+  });
+  assert.equal(anth.provider, 'anthropic');
+
+  const oai = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { OPENAI_API_KEY: 'sk-oai-test' },
+    fetchImpl: async (url, init) => {
+      assert.equal(url, 'https://api.openai.com/v1/chat/completions');
+      assert.equal(init.headers.authorization, 'Bearer sk-oai-test');
+      return { ok: true, json: async () => ({ choices: [{ message: { content: '{"verdict":"FAIL","summary":"Bug","blockers":["Crash"]}' } }] }) };
+    },
+  });
+  assert.equal(oai.provider, 'openai');
+});
+
+test('verifyPullRequest posts verify status, PR review, and verifier check run end-to-end', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    calls.push({ method, url, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith('/pulls/42')) {
+      return { ok: true, status: 200, json: async () => ({ number: 42, title: 'feat: x', body: '', base: { ref: 'main' }, head: { ref: 'feat/x', sha: HEAD_SHA } }) };
+    }
+    if (url.includes('/pulls/42/files')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => [{ filename: 'src/x.mjs', status: 'added', additions: 5, deletions: 0, patch: '+export const x = 1;' }] };
+    }
+    if (url.endsWith(`/commits/${HEAD_SHA}/check-runs`)) {
+      return { ok: true, status: 200, json: async () => ({ check_runs: [{ name: 'CI', status: 'completed', conclusion: 'success' }] }) };
+    }
+    if (url.includes('/issues/42/comments')) {
+      return { ok: true, status: 200, headers: new Headers(), json: async () => [{ user: { id: 424242 }, body: 'VERIFY #42 1111111: FAIL' }] };
+    }
+    if (url === 'https://api.anthropic.com/v1/messages') {
+      return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: '{"verdict":"PASS","summary":"Clean change.","blockers":[],"notes":[]}' }] }) };
+    }
+    return { ok: true, status: 201, json: async () => ({ id: 1 }) };
+  };
+
+  const out = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 42,
+    token: 'ghs_verifier_token',
+    verifierBotId: 424242,
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl,
+  });
+
+  assert.equal(out.round, 2);
+  assert.equal(out.result.verdict, 'PASS');
+  assert.match(out.body, /^VERIFY #42 abcdef1: PASS\nhead: abcdef1234567890abcdef1234567890abcdef12; round: 2;/);
+
+  const statusCall = calls.find((c) => c.method === 'POST' && c.url.endsWith(`/statuses/${HEAD_SHA}`));
+  const reviewCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/pulls/42/reviews'));
+  const checkCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/check-runs'));
+  assert.equal(statusCall.body.context, 'verify');
+  assert.equal(statusCall.body.state, 'success');
+  assert.equal(reviewCall.body.event, 'APPROVE');
+  assert.equal(checkCall.body.name, 'verifier');
+  assert.equal(checkCall.body.conclusion, 'success');
+
+  const formatted = formatVerdictBody({ prNumber: 42, headSha: HEAD_SHA, round: 2, result: { verdict: 'FAIL', summary: 'Bad', blockers: ['B1'], notes: ['N1'] }, provider: 'openai', model: 'gpt-4.1' });
+  assert.match(formatted, /### Blockers/);
+  assert.match(formatted, /### Notes/);
+});

@@ -42,6 +42,7 @@ const usage = `Circuit (Node 22+): circuit <command> [args]
 Commands:
   status [--json]
   doctor [--auth] [--json] [--repo <owner/repo>]
+  setup-apps [--role builders|verifier|both] [--org <org>] [--print-manifests]
   my-prs [--json|--markdown] [--role <role>] [--branch <branch>] [--all]
   reap-report [--json|--markdown] [--stale-hours <n>]
   check-prs [--json] [--exclude-branch <branch>] <path...>
@@ -57,6 +58,12 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     const { runDoctor } = await import('../src/tools/doctor.mjs');
     const res = await runDoctor(argv.slice(1), { cwd });
     if (res.exitCode) process.exitCode = res.exitCode;
+    return;
+  }
+  if (command === 'setup-apps') {
+    const { runCli } = await import('../src/tools/setup-apps.mjs');
+    const code = await runCli(argv.slice(1));
+    if (code) process.exitCode = code;
     return;
   }
   if (command === 'my-prs') {

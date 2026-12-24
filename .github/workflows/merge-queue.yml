@@ -1,0 +1,57 @@
+name: Circuit Merge Queue (Reusable)
+
+# Serializes and squash-merges PRs that carry a human-applied `merge-queue` label,
+# a trusted `verify` commit status from `circuit-verifier`, and green required checks.
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: Default-branch-restricted GitHub Environment holding queue App credentials
+        required: false
+        default: circuit-queue
+        type: string
+      runs_on:
+        description: Runner label (ubuntu-latest or self-hosted)
+        required: false
+        default: ubuntu-latest
+        type: string
+    secrets:
+      CIRCUIT_BUILDERS_APP_ID:
+        required: true
+      CIRCUIT_BUILDERS_INSTALLATION_ID:
+        required: true
+      CIRCUIT_BUILDERS_APP_KEY_PEM:
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: circuit-merge-queue-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  queue:
+    runs-on: ${{ inputs.runs_on }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Circuit Merge Queue
+        env:
+          CIRCUIT_REPO: ${{ github.repository }}
+          CIRCUIT_BUILDERS_APP_ID: ${{ secrets.CIRCUIT_BUILDERS_APP_ID }}
+          CIRCUIT_BUILDERS_INSTALLATION_ID: ${{ secrets.CIRCUIT_BUILDERS_INSTALLATION_ID }}
+          CIRCUIT_BUILDERS_APP_KEY_PEM: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}
+        run: |
+          node node_modules/@sharedot/circuit/bin/circuit-token.mjs builders -- \
+            node node_modules/@sharedot/circuit/src/merge-queue/index.mjs

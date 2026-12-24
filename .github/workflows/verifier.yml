@@ -1,0 +1,75 @@
+name: Circuit Verifier (Reusable)
+
+# Runs from the default branch (`pull_request_target` / `workflow_run`).
+# Never checks out or executes untrusted PR code; reviews PR diffs read-only via GitHub API
+# using BYOK ANTHROPIC_API_KEY or OPENAI_API_KEY and publishes verdicts via the dedicated
+# `circuit-verifier` GitHub App stored in a default-branch-restricted GitHub Environment.
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number to verify
+        required: true
+        type: number
+      environment:
+        description: Default-branch-restricted GitHub Environment holding verifier secrets
+        required: false
+        default: circuit-verifier
+        type: string
+      provider:
+        description: LLM provider override (anthropic or openai)
+        required: false
+        default: ''
+        type: string
+      model:
+        description: LLM model override
+        required: false
+        default: ''
+        type: string
+      runs_on:
+        description: Runner label (ubuntu-latest or self-hosted)
+        required: false
+        default: ubuntu-latest
+        type: string
+    secrets:
+      CIRCUIT_VERIFIER_APP_ID:
+        required: true
+      CIRCUIT_VERIFIER_INSTALLATION_ID:
+        required: true
+      CIRCUIT_VERIFIER_APP_KEY_PEM:
+        required: true
+      ANTHROPIC_API_KEY:
+        required: false
+      OPENAI_API_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ${{ inputs.runs_on }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch (read-only config)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run isolated API-key Verifier
+        env:
+          CIRCUIT_REPO: ${{ github.repository }}
+          CIRCUIT_VERIFIER_APP_ID: ${{ secrets.CIRCUIT_VERIFIER_APP_ID }}
+          CIRCUIT_VERIFIER_INSTALLATION_ID: ${{ secrets.CIRCUIT_VERIFIER_INSTALLATION_ID }}
+          CIRCUIT_VERIFIER_APP_KEY_PEM: ${{ secrets.CIRCUIT_VERIFIER_APP_KEY_PEM }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CIRCUIT_VERIFIER_PROVIDER: ${{ inputs.provider }}
+          CIRCUIT_VERIFIER_MODEL: ${{ inputs.model }}
+        run: node node_modules/@sharedot/circuit/src/verifier/review-api.mjs "${{ inputs.pr_number }}"
