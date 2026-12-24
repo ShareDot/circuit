@@ -48,13 +48,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint read-only token for private Circuit runtime (if installed on ShareDot/circuit)
+        id: runtime_token
+        if: ${{ !secrets.CIRCUIT_RUNTIME_TOKEN }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CIRCUIT_BUILDERS_APP_ID }}
+          private-key: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}
+          owner: ShareDot
+          repositories: circuit
+
       - name: Checkout Circuit runtime
         uses: actions/checkout@v4
         with:
           repository: ShareDot/circuit
           ref: ${{ inputs.circuit_ref }}
           path: .circuit-runtime
-          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || github.token }}
+          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || steps.runtime_token.outputs.token || github.token }}
           persist-credentials: false
 
       - name: Setup Node 22

@@ -8,7 +8,9 @@
 //     so API keys and GitHub App tokens are unreachable by the model.
 //   - Publishes the verdict (`verify` commit status + PR review + `verifier` check run) using the
 //     dedicated `circuit-verifier` GitHub App token.
-import { realpathSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -206,12 +208,112 @@ export async function callOpenAI({ apiKey, model = DEFAULT_OPENAI_MODEL, prompt,
   return { text, provider: 'openai', model, usage: data?.usage ?? null };
 }
 
-/** Select provider from explicit config or available BYOK environment secret. */
-export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl = fetch }) {
+export const VERDICT_JSON_SCHEMA = Object.freeze({
+  type: 'object',
+  additionalProperties: false,
+  required: ['verdict', 'summary', 'blockers', 'notes'],
+  properties: {
+    verdict: { type: 'string', enum: ['PASS', 'FAIL'] },
+    summary: { type: 'string' },
+    blockers: { type: 'array', items: { type: 'string' } },
+    notes: { type: 'array', items: { type: 'string' } },
+  },
+});
+
+/** Build a strictly sanitized environment for CLI subprocesses, stripping all GitHub/API secrets. */
+export function isolatedCliEnv(env = process.env, workDir = tmpdir()) {
+  const safe = {
+    PATH: env.PATH || '/usr/local/bin:/usr/bin:/bin',
+    HOME: env.HOME || workDir,
+    TMPDIR: workDir,
+    LANG: env.LANG || 'C.UTF-8',
+  };
+  if (env.CODEX_HOME) safe.CODEX_HOME = env.CODEX_HOME;
+  if (env.XDG_CONFIG_HOME) safe.XDG_CONFIG_HOME = env.XDG_CONFIG_HOME;
+  if (env.XDG_CACHE_HOME) safe.XDG_CACHE_HOME = env.XDG_CACHE_HOME;
+  return safe;
+}
+
+/** Run Codex CLI (`codex exec`) in an isolated read-only temp directory using the user's Codex subscription. */
+export function callCodexCli({ prompt, model = '', executable = 'codex', env = process.env, execImpl = execFileSync }) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-codex-'));
+  try {
+    const schemaPath = path.join(dir, 'schema.json');
+    const outPath = path.join(dir, 'judgment.json');
+    writeFileSync(schemaPath, JSON.stringify(VERDICT_JSON_SCHEMA));
+    const args = [
+      'exec',
+      '--ephemeral',
+      '--skip-git-repo-check',
+      '--sandbox', 'read-only',
+      '--output-schema', schemaPath,
+      '--output-last-message', outPath,
+      '--cd', dir,
+    ];
+    if (model) args.push('--model', model);
+    args.push('-');
+    const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
+    const stdout = execImpl(executable, args, {
+      cwd: dir,
+      env: isolatedCliEnv(env, dir),
+      input: fullPrompt,
+      encoding: 'utf8',
+      timeout: 300_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    let text = '';
+    try { text = readFileSync(outPath, 'utf8'); } catch { text = String(stdout ?? ''); }
+    return { text, provider: 'codex-cli', model: model || 'codex-default', usage: null };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Run Claude CLI (`claude -p`) in an isolated temp directory with tools disabled using the user's Claude subscription. */
+export function callClaudeCli({ prompt, model = '', executable = 'claude', env = process.env, execImpl = execFileSync }) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-claude-'));
+  try {
+    const args = ['-p', '--output-format', 'text', '--tools', ''];
+    if (model) args.push('--model', model);
+    const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
+    const stdout = execImpl(executable, args, {
+      cwd: dir,
+      env: isolatedCliEnv(env, dir),
+      input: fullPrompt,
+      encoding: 'utf8',
+      timeout: 300_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { text: String(stdout ?? ''), provider: 'claude-cli', model: model || 'claude-default', usage: null };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Select provider from explicit config (`anthropic`, `openai`, `codex-cli`, `claude-cli`) or available BYOK secret. */
+export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl = fetch, execImpl = execFileSync }) {
   const preferred = String(env.CIRCUIT_VERIFIER_PROVIDER || '').toLowerCase();
   const anthropicKey = env.ANTHROPIC_API_KEY || '';
   const openaiKey = env.OPENAI_API_KEY || '';
 
+  if (preferred === 'codex-cli') {
+    return callCodexCli({
+      prompt,
+      model: env.CIRCUIT_VERIFIER_MODEL || '',
+      executable: env.CIRCUIT_CODEX_BIN || 'codex',
+      env,
+      execImpl,
+    });
+  }
+  if (preferred === 'claude-cli') {
+    return callClaudeCli({
+      prompt,
+      model: env.CIRCUIT_VERIFIER_MODEL || '',
+      executable: env.CIRCUIT_CLAUDE_BIN || 'claude',
+      env,
+      execImpl,
+    });
+  }
   if (preferred === 'anthropic' || (!preferred && anthropicKey)) {
     if (!anthropicKey) throw new Error('CIRCUIT_VERIFIER_PROVIDER=anthropic requires ANTHROPIC_API_KEY');
     return callAnthropic({ apiKey: anthropicKey, model: env.CIRCUIT_VERIFIER_MODEL || DEFAULT_ANTHROPIC_MODEL, prompt, fetchImpl });
@@ -220,7 +322,7 @@ export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl
     if (!openaiKey) throw new Error('CIRCUIT_VERIFIER_PROVIDER=openai requires OPENAI_API_KEY');
     return callOpenAI({ apiKey: openaiKey, model: env.CIRCUIT_VERIFIER_MODEL || DEFAULT_OPENAI_MODEL, prompt, fetchImpl });
   }
-  throw new Error('No Verifier API key configured. Set ANTHROPIC_API_KEY or OPENAI_API_KEY.');
+  throw new Error('No Verifier provider configured. Set ANTHROPIC_API_KEY, OPENAI_API_KEY, or CIRCUIT_VERIFIER_PROVIDER=codex-cli|claude-cli.');
 }
 
 /** Format the canonical Verifier comment/review body recognized by merge-queue and delivery-records. */

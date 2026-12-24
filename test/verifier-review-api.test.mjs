@@ -4,6 +4,7 @@ import {
   buildReviewPrompt,
   formatVerdictBody,
   invokeReviewerModel,
+  isolatedCliEnv,
   parseVerdictJson,
   verifyPullRequest,
 } from '../src/verifier/review-api.mjs';
@@ -39,8 +40,47 @@ test('parseVerdictJson validates PASS, FAIL, fenced JSON, and fails closed when 
   assert.throws(() => parseVerdictJson('{"verdict":"MAYBE"}'), /invalid verdict/);
 });
 
-test('invokeReviewerModel routes to Anthropic or OpenAI based on BYOK env keys and fails closed when missing', async () => {
-  await assert.rejects(() => invokeReviewerModel({ prompt: 'hi', env: {} }), /No Verifier API key/);
+test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli and strips secrets from CLI env', async () => {
+  await assert.rejects(() => invokeReviewerModel({ prompt: 'hi', env: {} }), /No Verifier provider/);
+
+  const safeEnv = isolatedCliEnv({
+    PATH: '/usr/bin',
+    HOME: '/home/runner',
+    CODEX_HOME: '/home/runner/.codex',
+    GH_TOKEN: 'secret_gh',
+    CIRCUIT_VERIFIER_APP_KEY_PEM: 'secret_pem',
+    ANTHROPIC_API_KEY: 'secret_key',
+  });
+  assert.equal(safeEnv.CODEX_HOME, '/home/runner/.codex');
+  assert.equal('GH_TOKEN' in safeEnv, false);
+  assert.equal('CIRCUIT_VERIFIER_APP_KEY_PEM' in safeEnv, false);
+  assert.equal('ANTHROPIC_API_KEY' in safeEnv, false);
+
+  const codex = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', GH_TOKEN: 'must_not_leak' },
+    execImpl: (cmd, args, opts) => {
+      assert.equal(cmd, 'codex');
+      assert.equal(args[0], 'exec');
+      assert.equal(args.includes('--sandbox'), true);
+      assert.equal('GH_TOKEN' in opts.env, false);
+      return '{"verdict":"PASS","summary":"Codex CLI OK","blockers":[],"notes":[]}';
+    },
+  });
+  assert.equal(codex.provider, 'codex-cli');
+
+  const claude = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { CIRCUIT_VERIFIER_PROVIDER: 'claude-cli', GH_TOKEN: 'must_not_leak' },
+    execImpl: (cmd, args, opts) => {
+      assert.equal(cmd, 'claude');
+      assert.equal(args[0], '-p');
+      assert.equal(args.includes('--tools'), true);
+      assert.equal('GH_TOKEN' in opts.env, false);
+      return '{"verdict":"PASS","summary":"Claude CLI OK","blockers":[],"notes":[]}';
+    },
+  });
+  assert.equal(claude.provider, 'claude-cli');
 
   const anth = await invokeReviewerModel({
     prompt: 'review this',

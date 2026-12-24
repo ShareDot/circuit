@@ -2,8 +2,8 @@ name: Circuit Verifier (Reusable)
 
 # Runs from the default branch (`pull_request_target` / `workflow_run`).
 # Never checks out or executes untrusted PR code; reviews PR diffs read-only via GitHub API
-# using BYOK ANTHROPIC_API_KEY or OPENAI_API_KEY and publishes verdicts via the dedicated
-# `circuit-verifier` GitHub App stored in a default-branch-restricted GitHub Environment.
+# using either BYOK API keys (`anthropic`, `openai` on `ubuntu-latest`) or local subscription CLIs
+# (`codex-cli`, `claude-cli` on a self-hosted runner) and publishes verdicts via `circuit-verifier`.
 on:
   workflow_call:
     inputs:
@@ -22,17 +22,17 @@ on:
         default: main
         type: string
       provider:
-        description: LLM provider override (anthropic or openai)
+        description: Reviewer backend (anthropic, openai, codex-cli, or claude-cli)
         required: false
         default: ''
         type: string
       model:
-        description: LLM model override
+        description: Model override
         required: false
         default: ''
         type: string
       runs_on:
-        description: Runner label (ubuntu-latest or self-hosted)
+        description: Runner label string (e.g. ubuntu-latest) or JSON array (e.g. ["self-hosted","macOS"])
         required: false
         default: ubuntu-latest
         type: string
@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ${{ inputs.runs_on }}
+    runs-on: ${{ startsWith(inputs.runs_on, '[') && fromJSON(inputs.runs_on) || inputs.runs_on }}
     environment: ${{ inputs.environment }}
     timeout-minutes: 10
     steps:
@@ -64,13 +64,24 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint read-only token for private Circuit runtime (if installed on ShareDot/circuit)
+        id: runtime_token
+        if: ${{ !secrets.CIRCUIT_RUNTIME_TOKEN }}
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CIRCUIT_VERIFIER_APP_ID }}
+          private-key: ${{ secrets.CIRCUIT_VERIFIER_APP_KEY_PEM }}
+          owner: ShareDot
+          repositories: circuit
+
       - name: Checkout Circuit runtime
         uses: actions/checkout@v4
         with:
           repository: ShareDot/circuit
           ref: ${{ inputs.circuit_ref }}
           path: .circuit-runtime
-          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || github.token }}
+          token: ${{ secrets.CIRCUIT_RUNTIME_TOKEN || steps.runtime_token.outputs.token || github.token }}
           persist-credentials: false
 
       - name: Setup Node 22
@@ -78,7 +89,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Run isolated API-key Verifier
+      - name: Run isolated Verifier
         env:
           CIRCUIT_REPO: ${{ github.repository }}
           CIRCUIT_VERIFIER_APP_ID: ${{ secrets.CIRCUIT_VERIFIER_APP_ID }}
