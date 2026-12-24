@@ -22,8 +22,8 @@ const DEFAULT_DOCS_URL = 'https://github.com/ShareDot/circuit/blob/main/docs/cir
 // A line of the record's text that quotes the user (`> ...`).
 const QUOTED = /^[ \t]*>[ \t]*\S/m;
 
-const recordsOf = (comments, buildersSlug) => comments
-  .filter((comment) => trusted(comment, buildersSlug))
+const recordsOf = (comments, buildersSlug, approverIds = []) => comments
+  .filter((comment) => trusted(comment, buildersSlug, approverIds))
   .map((comment) => ({ ...parseRecord(comment.body), comment }))
   .filter((rec) => rec.kind);
 
@@ -44,7 +44,7 @@ export function partOf(body) {
 }
 
 /** Follow an origin chain of at most three hops to quoted user text: `{ ok, edited?, why? }`. */
-export async function resolveOrigin(url, { repo, getComment, isPull = async () => false, buildersSlug = 'circuit-builders' }) {
+export async function resolveOrigin(url, { repo, getComment, isPull = async () => false, buildersSlug = 'circuit-builders', approverIds = [] }) {
   const seen = new Set();
   let edited = false;
   for (let hop = 0; hop < 3; hop += 1) {
@@ -58,7 +58,7 @@ export async function resolveOrigin(url, { repo, getComment, isPull = async () =
     // Prompt records live on issues only, never on PR comment threads.
     const rec = comment
       && String(comment.issue_url).endsWith(`/issues/${link[2]}`)
-      && trusted(comment, buildersSlug)
+      && trusted(comment, buildersSlug, approverIds)
       && !(await isPull(Number(link[2])))
       && parseRecord(comment.body);
     if (!rec || !['initial', 'decision'].includes(rec.kind) || rec.status === 'not-found') {
@@ -85,6 +85,7 @@ export async function evaluate(
     getComment,
     isPull,
     buildersSlug = 'circuit-builders',
+    approverIds = [],
     exemptBranches = DEFAULT_EXEMPT_BRANCHES,
   },
 ) {
@@ -100,7 +101,7 @@ export async function evaluate(
   const wants = new Set([`pr:${pr.number}`, `branch:${pr.head.ref}`]);
   const found = [];
   for (const number of numbers) {
-    const records = recordsOf(issues.get(number).comments, buildersSlug);
+    const records = recordsOf(issues.get(number).comments, buildersSlug, approverIds);
     const initials = [
       ...new Map(
         records
@@ -112,7 +113,7 @@ export async function evaluate(
     const dispatches = records.filter((rec) => rec.kind === 'dispatch' && rec.targets.some((target) => wants.has(target)));
     for (const rec of [...dispatches, ...initials]) {
       if (rec.kind === 'dispatch' && !rec.origin) return { outcome: 'conflict', why: `a dispatch on #${number} has no origin` };
-      const origin = rec.origin && await resolveOrigin(rec.origin, { repo, getComment, isPull, buildersSlug });
+      const origin = rec.origin && await resolveOrigin(rec.origin, { repo, getComment, isPull, buildersSlug, approverIds });
       if (origin && !origin.ok) {
         return {
           outcome: 'conflict',
@@ -154,6 +155,7 @@ export async function check(
     effectiveAt = null,
     trialPrs = [],
     buildersSlug = 'circuit-builders',
+    approverIds = [],
     exemptBranches = DEFAULT_EXEMPT_BRANCHES,
     docsUrl = DEFAULT_DOCS_URL,
     log = console.log,
@@ -201,6 +203,7 @@ export async function check(
         getComment,
         isPull,
         buildersSlug,
+        approverIds,
         exemptBranches,
       });
       verdict = {
@@ -277,6 +280,7 @@ export async function runCli(argv = process.argv.slice(2), { cwd = process.cwd()
     effectiveAt,
     trialPrs,
     buildersSlug: cfg.identities.buildersSlug,
+    approverIds: cfg.identities.approverIds,
     exemptBranches: cfg.exemptBranches,
     log,
   });

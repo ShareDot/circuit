@@ -39,12 +39,15 @@ const ATTRS = {
 const attr = (key) => (Object.hasOwn(ATTRS, key) ? ATTRS[key] : null);
 const TRUSTED_ASSOCIATIONS = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
 
-/** Whether a comment's author may write records: the configured builders App, or a repo owner/member/collaborator. */
-export function trusted(comment, buildersSlug = 'circuit-builders') {
+/** Whether a comment's author may write records: the configured builders App, a configured approverId, or a repo owner/member/collaborator. */
+export function trusted(comment, buildersSlug = 'circuit-builders', approverIds = []) {
   const botLogin = String(buildersSlug || 'circuit-builders').endsWith('[bot]')
     ? String(buildersSlug)
     : `${buildersSlug || 'circuit-builders'}[bot]`;
-  return comment?.user?.login === botLogin || TRUSTED_ASSOCIATIONS.has(comment?.author_association);
+  const ids = Array.isArray(approverIds) ? approverIds : [];
+  return comment?.user?.login === botLogin
+    || (Number.isSafeInteger(comment?.user?.id) && ids.includes(comment.user.id))
+    || TRUSTED_ASSOCIATIONS.has(comment?.author_association);
 }
 
 const LINE = new RegExp(`^<!-- ${MARKER}((?: [a-z_]+=[^\\s>]*)+) -->$`);
@@ -134,7 +137,7 @@ export function githubApi(token, repo, base = process.env.GITHUB_API_URL || 'htt
 }
 
 /** Post the record unless the issue already holds the same record; returns `{ id, url, posted }`. */
-export async function record(api, issue, fields, { buildersSlug = 'circuit-builders' } = {}) {
+export async function record(api, issue, fields, { buildersSlug = 'circuit-builders', approverIds = [] } = {}) {
   if (fields.kind === 'decision' && fields.head === undefined) {
     const heads = [];
     for (const target of fields.targets ?? []) {
@@ -146,7 +149,7 @@ export async function record(api, issue, fields, { buildersSlug = 'circuit-build
   const { id, body } = formatRecord(fields, { repo: api.repo });
   const same = (found) => found?.id === id && ['origin', 're', 'said_at'].every((key) => found[key] === fields[key]);
   const existing = (await api.paginate(`/issues/${issue}/comments`))
-    .find((comment) => trusted(comment, buildersSlug) && same(parseRecord(comment.body)));
+    .find((comment) => trusted(comment, buildersSlug, approverIds) && same(parseRecord(comment.body)));
   if (existing) return { id, url: existing.html_url, posted: false };
   const comment = await api.post(`/issues/${issue}/comments`, { body });
   return { id, url: comment.html_url, posted: true };
@@ -189,7 +192,7 @@ export async function runCli(argv = process.argv.slice(2), { cwd = process.cwd()
     api,
     issue,
     { ...fields, words: wordsFromFile(readFileSync(file, 'utf8')) },
-    { buildersSlug: cfg.identities.buildersSlug },
+    { buildersSlug: cfg.identities.buildersSlug, approverIds: cfg.identities.approverIds },
   );
   output(`${result.posted ? 'recorded' : 'already recorded'} ${result.id}: ${result.url}`);
   return 0;

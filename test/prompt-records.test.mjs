@@ -64,9 +64,11 @@ test('formatRecord and parseRecord round-trip canonical markers and enforce inva
   assert.equal(parseRecord('not a prompt record'), null);
 });
 
-test('trusted honors configured buildersSlug and repo associations', () => {
+test('trusted honors configured buildersSlug, approverIds, and repo associations', () => {
   assert.equal(trusted({ user: { login: 'acme-builders[bot]' }, author_association: 'NONE' }, 'acme-builders'), true);
   assert.equal(trusted({ user: { login: 'other-builders[bot]' }, author_association: 'NONE' }, 'acme-builders'), false);
+  assert.equal(trusted({ user: { id: 98765, login: 'org-member' }, author_association: 'NONE' }, 'acme-builders', [98765]), true);
+  assert.equal(trusted({ user: { id: 11111, login: 'stranger' }, author_association: 'NONE' }, 'acme-builders', [98765]), false);
   assert.equal(trusted({ user: { login: 'alice' }, author_association: 'COLLABORATOR' }, 'acme-builders'), true);
   assert.equal(trusted({ user: { login: 'stranger' }, author_association: 'NONE' }, 'acme-builders'), false);
 });

@@ -33,11 +33,11 @@ export function classifySurfaces(files, surfaceGlobs = {}) {
 }
 
 /** Extract prompt lineage (`prompt_origin` and `prompt_records`) from trusted issue comments and optional claim origin. */
-export function extractPromptLineage({ issueComments = [], claimOrigin = null, buildersSlug = 'circuit-builders' } = {}) {
+export function extractPromptLineage({ issueComments = [], claimOrigin = null, buildersSlug = 'circuit-builders', approverIds = [] } = {}) {
   const records = [];
   const seen = new Set();
   const sorted = (Array.isArray(issueComments) ? issueComments : [])
-    .filter((c) => trusted(c, buildersSlug))
+    .filter((c) => trusted(c, buildersSlug, approverIds))
     .sort((a, b) => String(a?.created_at || '').localeCompare(String(b?.created_at || '')));
 
   for (const comment of sorted) {
@@ -77,6 +77,7 @@ export function buildDeliveryRecord({
   issueComments = [],
   claimOrigin = null,
   buildersSlug = 'circuit-builders',
+  approverIds = [],
   verifierBotId = null,
   surfaceGlobs = {},
   regressions = [],
@@ -112,7 +113,7 @@ export function buildDeliveryRecord({
   const filenames = files.map((f) => (typeof f === 'string' ? f : f.filename)).filter(Boolean);
   const additions = Number.isFinite(pr.additions) ? pr.additions : files.reduce((s, f) => s + (f.additions || 0), 0);
   const deletions = Number.isFinite(pr.deletions) ? pr.deletions : files.reduce((s, f) => s + (f.deletions || 0), 0);
-  const promptLineage = extractPromptLineage({ issueComments, claimOrigin, buildersSlug });
+  const promptLineage = extractPromptLineage({ issueComments, claimOrigin, buildersSlug, approverIds });
 
   return {
     schema: DELIVERY_SCHEMA,
