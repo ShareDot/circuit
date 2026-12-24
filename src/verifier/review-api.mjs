@@ -243,6 +243,7 @@ export function callCodexCli({ prompt, model = '', executable = 'codex', env = p
     writeFileSync(schemaPath, JSON.stringify(VERDICT_JSON_SCHEMA));
     const args = [
       'exec',
+      '--ignore-user-config',
       '--ephemeral',
       '--skip-git-repo-check',
       '--sandbox', 'read-only',
@@ -290,6 +291,26 @@ export function callClaudeCli({ prompt, model = '', executable = 'claude', env =
   }
 }
 
+/** Run Antigravity CLI (`agy -p`) in an isolated temp directory in read-only plan mode with sandbox enabled. */
+export function callAntigravityCli({ prompt, model = '', executable = 'agy', env = process.env, execImpl = execFileSync }) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-agy-'));
+  try {
+    const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
+    const args = ['-p', fullPrompt, '--output-format', 'text', '--mode', 'plan', '--sandbox'];
+    if (model) args.push('--model', model);
+    const stdout = execImpl(executable, args, {
+      cwd: dir,
+      env: isolatedCliEnv(env, dir),
+      encoding: 'utf8',
+      timeout: 300_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { text: String(stdout ?? ''), provider: 'antigravity-cli', model: model || 'agy-default', usage: null };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Resolve a CLI executable from explicit override, PATH, or common macOS/Linux install locations. */
 export function resolveCliExecutable(name, explicit = '', env = process.env, exists = existsSync) {
   if (explicit) return explicit;
@@ -308,7 +329,7 @@ export function resolveCliExecutable(name, explicit = '', env = process.env, exi
   return name;
 }
 
-/** Select provider from explicit config (`anthropic`, `openai`, `codex-cli`, `claude-cli`) or available BYOK secret. */
+/** Select provider from explicit config (`anthropic`, `openai`, `codex-cli`, `claude-cli`, `antigravity-cli`) or available BYOK secret. */
 export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl = fetch, execImpl = execFileSync }) {
   const preferred = String(env.CIRCUIT_VERIFIER_PROVIDER || '').toLowerCase();
   const anthropicKey = env.ANTHROPIC_API_KEY || '';
@@ -332,6 +353,17 @@ export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl
     } catch (err) {
       if (err?.code === 'ENOENT') {
         throw new Error(`claude CLI not found (tried "${executable}"). Install Claude Code CLI or set CIRCUIT_CLAUDE_BIN=/path/to/claude.`);
+      }
+      throw err;
+    }
+  }
+  if (preferred === 'antigravity-cli' || preferred === 'agy-cli') {
+    const executable = resolveCliExecutable('agy', env.CIRCUIT_AGY_BIN || '', env);
+    try {
+      return callAntigravityCli({ prompt, model: env.CIRCUIT_VERIFIER_MODEL || '', executable, env, execImpl });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new Error(`agy CLI not found (tried "${executable}"). Install Antigravity CLI or set CIRCUIT_AGY_BIN=/path/to/agy.`);
       }
       throw err;
     }
@@ -412,14 +444,17 @@ export async function verifyPullRequest({
       description: result.summary.slice(0, 140),
     });
 
-    // 2. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the VERIFY header.
+    // 2. Canonical issue comment carrying the VERIFY header (read by my-prs, delivery-records, and round counter).
+    await gh.request('POST', `/issues/${prNumber}/comments`, { body });
+
+    // 3. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the VERIFY header.
     await gh.request('POST', `/pulls/${prNumber}/reviews`, {
       commit_id: headSha,
       event: result.verdict === 'PASS' ? 'APPROVE' : 'REQUEST_CHANGES',
       body,
     });
 
-    // 3. Completed check run (`verifier`) for GitHub UI visibility.
+    // 4. Completed check run (`verifier`) for GitHub UI visibility.
     await gh.request('POST', '/check-runs', {
       name: 'verifier',
       head_sha: headSha,

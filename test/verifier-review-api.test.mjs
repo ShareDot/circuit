@@ -60,8 +60,9 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     prompt: 'review this',
     env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', GH_TOKEN: 'must_not_leak' },
     execImpl: (cmd, args, opts) => {
-      assert.equal(cmd, 'codex');
+      assert.equal(cmd.endsWith('codex'), true);
       assert.equal(args[0], 'exec');
+      assert.equal(args.includes('--ignore-user-config'), true);
       assert.equal(args.includes('--sandbox'), true);
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Codex CLI OK","blockers":[],"notes":[]}';
@@ -73,7 +74,7 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     prompt: 'review this',
     env: { CIRCUIT_VERIFIER_PROVIDER: 'claude-cli', GH_TOKEN: 'must_not_leak' },
     execImpl: (cmd, args, opts) => {
-      assert.equal(cmd, 'claude');
+      assert.equal(cmd.endsWith('claude'), true);
       assert.equal(args[0], '-p');
       assert.equal(args.includes('--tools'), true);
       assert.equal('GH_TOKEN' in opts.env, false);
@@ -81,6 +82,20 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     },
   });
   assert.equal(claude.provider, 'claude-cli');
+
+  const agy = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { CIRCUIT_VERIFIER_PROVIDER: 'antigravity-cli', GH_TOKEN: 'must_not_leak' },
+    execImpl: (cmd, args, opts) => {
+      assert.equal(cmd.endsWith('agy'), true);
+      assert.equal(args[0], '-p');
+      assert.equal(args.includes('--mode'), true);
+      assert.equal(args.includes('--sandbox'), true);
+      assert.equal('GH_TOKEN' in opts.env, false);
+      return '{"verdict":"PASS","summary":"Antigravity CLI OK","blockers":[],"notes":[]}';
+    },
+  });
+  assert.equal(agy.provider, 'antigravity-cli');
 
   const anth = await invokeReviewerModel({
     prompt: 'review this',
@@ -142,10 +157,12 @@ test('verifyPullRequest posts verify status, PR review, and verifier check run e
   assert.match(out.body, /^VERIFY #42 abcdef1: PASS\nhead: abcdef1234567890abcdef1234567890abcdef12; round: 2;/);
 
   const statusCall = calls.find((c) => c.method === 'POST' && c.url.endsWith(`/statuses/${HEAD_SHA}`));
+  const commentCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/issues/42/comments'));
   const reviewCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/pulls/42/reviews'));
   const checkCall = calls.find((c) => c.method === 'POST' && c.url.endsWith('/check-runs'));
   assert.equal(statusCall.body.context, 'verify');
   assert.equal(statusCall.body.state, 'success');
+  assert.match(commentCall.body.body, /^VERIFY #42 abcdef1: PASS/);
   assert.equal(reviewCall.body.event, 'APPROVE');
   assert.equal(checkCall.body.name, 'verifier');
   assert.equal(checkCall.body.conclusion, 'success');
