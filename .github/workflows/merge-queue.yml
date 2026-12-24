@@ -31,7 +31,12 @@ on:
         required: false
 
 permissions:
+  actions: read
+  checks: read
   contents: read
+  issues: write
+  pull-requests: write
+  statuses: read
 
 concurrency:
   group: circuit-merge-queue-${{ github.repository }}
@@ -75,6 +80,7 @@ jobs:
       - name: Run Circuit Merge Queue
         env:
           CIRCUIT_REPO: ${{ github.repository }}
+          GH_CHECKS_TOKEN: ${{ github.token }}
           CIRCUIT_BUILDERS_APP_ID: ${{ secrets.CIRCUIT_BUILDERS_APP_ID }}
           CIRCUIT_BUILDERS_INSTALLATION_ID: ${{ secrets.CIRCUIT_BUILDERS_INSTALLATION_ID }}
           CIRCUIT_BUILDERS_APP_KEY_PEM: ${{ secrets.CIRCUIT_BUILDERS_APP_KEY_PEM }}

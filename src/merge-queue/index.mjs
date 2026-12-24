@@ -1844,18 +1844,33 @@ async function runCreatedAt(checksApi) {
   }
 }
 
+async function resolveActorId(api) {
+  try {
+    const id = (await api.request('GET', '/user')).data?.id;
+    if (id) return id;
+  } catch (error) {
+    // GitHub App installation tokens cannot call GET /user (HTTP 403); resolve `<buildersSlug>[bot]` instead.
+    const slug = CIRCUIT_CONFIG.identities?.buildersSlug;
+    if (!slug) throw error;
+    const bot = (await api.request('GET', `/users/${encodeURIComponent(`${slug}[bot]`)}`)).data;
+    if (bot?.id) return bot.id;
+    throw error;
+  }
+  throw new Error('GitHub automation token actor id is required');
+}
+
 async function main() {
-  const token = process.env.GH_TOKEN;
-  const checksToken = process.env.GH_CHECKS_TOKEN;
-  const repository = process.env.GITHUB_REPOSITORY;
+  const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+  const checksToken = process.env.GH_CHECKS_TOKEN || token;
+  const repository = process.env.GITHUB_REPOSITORY || CIRCUIT_CONFIG.repo;
   if (!token) throw new Error('GH_TOKEN is required');
   if (!checksToken) throw new Error('GH_CHECKS_TOKEN is required');
   if (!repository) throw new Error('GITHUB_REPOSITORY is required');
 
   const rulesetPath = process.env.MERGE_QUEUE_RULESET_PATH
     ? path.resolve(process.env.MERGE_QUEUE_RULESET_PATH)
-    : path.join(ROOT, '.github/rulesets/main.json');
-  const ruleset = JSON.parse(fs.readFileSync(rulesetPath, 'utf8'));
+    : path.join(process.cwd(), '.github/rulesets/main.json');
+  const ruleset = fs.existsSync(rulesetPath) ? JSON.parse(fs.readFileSync(rulesetPath, 'utf8')) : null;
   const requiredChecks = queueRequiredChecks(ruleset);
   const event = process.env.GITHUB_EVENT_PATH
     ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8'))
@@ -1872,8 +1887,7 @@ async function main() {
   });
 
   if (process.argv[2] === 'record-approval') {
-    const actorId = (await api.request('GET', '/user')).data.id;
-    if (!actorId) throw new Error('GitHub automation token actor id is required');
+    const actorId = await resolveActorId(api);
     await recordApproval(api, event, actorId, { eventAt: await runCreatedAt(checksApi) });
     return;
   }
@@ -1881,8 +1895,7 @@ async function main() {
   await ensureLabel(api, BLOCKED_LABEL, 'D93F0B', 'Merge queue needs a code, conflict, or policy fix');
   // The queue's own label changes go through the workflow token, whose events wake nothing (changeLabel).
   api.labels = checksApi;
-  const actorId = (await api.request('GET', '/user')).data.id;
-  if (!actorId) throw new Error('GitHub automation token actor id is required');
+  const actorId = await resolveActorId(api);
   await handleQueueEvent(api, event, actorId);
   // Every blocked PR's cause on a scan with no event or when the last full re-read is stale; else the
   // event's own PR's (rereadScope).
@@ -1890,7 +1903,7 @@ async function main() {
     { ...await rereadScope(checksApi, event, process.env.GITHUB_EVENT_NAME), threads: requiresThreadResolution(ruleset) });
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const isMain = process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
 if (isMain) {
   main().catch((error) => {
     console.error(`DIY merge queue failed: ${error.stack || error.message}`);
