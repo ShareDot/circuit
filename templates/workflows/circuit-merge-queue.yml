@@ -1,0 +1,24 @@
+name: Circuit Merge Queue
+
+on:
+  pull_request_target:
+    types: [labeled, unlabeled, synchronize, reopened]
+  check_suite:
+    types: [completed]
+  status:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: write
+  pull-requests: write
+  statuses: write
+
+jobs:
+  queue:
+    uses: ShareDot/circuit/.github/workflows/merge-queue.yml@main
+    with:
+      environment: circuit-queue
+    secrets: inherit
