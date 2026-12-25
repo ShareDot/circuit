@@ -78,11 +78,14 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       assert.equal(args[0], 'exec');
       assert.equal(args.includes('--ignore-user-config'), true);
       assert.equal(args.includes('--sandbox'), true);
+      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.1-sol');
+      assert.equal(args.includes('model_reasoning_effort="medium"'), true);
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Codex CLI OK","blockers":[],"notes":[]}';
     },
   });
   assert.equal(codex.provider, 'codex-cli');
+  assert.equal(codex.model, 'gpt-6.1-sol:medium');
 
   const claude = await invokeReviewerModel({
     prompt: 'review this',
@@ -91,11 +94,14 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       assert.equal(cmd.endsWith('claude'), true);
       assert.equal(args[0], '-p');
       assert.equal(args.includes('--tools'), true);
+      assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-5');
+      assert.equal(args[args.indexOf('--effort') + 1], 'medium');
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Claude CLI OK","blockers":[],"notes":[]}';
     },
   });
   assert.equal(claude.provider, 'claude-cli');
+  assert.equal(claude.model, 'claude-opus-5-5:medium');
 
   const agy = await invokeReviewerModel({
     prompt: 'review this',

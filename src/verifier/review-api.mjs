@@ -21,6 +21,10 @@ import { verdictsIn } from '../lib/verify-pr-history.mjs';
 export const DEFAULT_MAX_DIFF_CHARS = 60_000;
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-20250514';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4.1';
+export const DEFAULT_CODEX_CLI_MODEL = 'gpt-6.1-sol';
+export const DEFAULT_CODEX_CLI_EFFORT = 'medium';
+export const DEFAULT_CLAUDE_CLI_MODEL = 'claude-opus-5-5';
+export const DEFAULT_CLAUDE_CLI_EFFORT = 'medium';
 
 export const SYSTEM_PROMPT = [
   'You are Circuit Verifier, an independent, adversarial code reviewer.',
@@ -264,7 +268,14 @@ function runCliSubprocess(execImpl, executable, args, options) {
 }
 
 /** Run Codex CLI (`codex exec`) in an isolated read-only temp directory using the user's Codex subscription. */
-export function callCodexCli({ prompt, model = '', executable = 'codex', env = process.env, execImpl = execFileSync }) {
+export function callCodexCli({
+  prompt,
+  model = DEFAULT_CODEX_CLI_MODEL,
+  effort = DEFAULT_CODEX_CLI_EFFORT,
+  executable = 'codex',
+  env = process.env,
+  execImpl = execFileSync,
+}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-codex-'));
   try {
     const schemaPath = path.join(dir, 'schema.json');
@@ -280,6 +291,7 @@ export function callCodexCli({ prompt, model = '', executable = 'codex', env = p
       '--output-last-message', outPath,
       '--cd', dir,
     ];
+    if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
     if (model) args.push('--model', model);
     args.push('-');
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
@@ -293,18 +305,27 @@ export function callCodexCli({ prompt, model = '', executable = 'codex', env = p
     });
     let text = '';
     try { text = readFileSync(outPath, 'utf8'); } catch { text = String(stdout ?? ''); }
-    return { text, provider: 'codex-cli', model: model || 'codex-default', usage: null };
+    const label = model || 'codex-default';
+    return { text, provider: 'codex-cli', model: effort ? `${label}:${effort}` : label, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 /** Run Claude CLI (`claude -p`) in an isolated temp directory with tools disabled using the user's Claude subscription. */
-export function callClaudeCli({ prompt, model = '', executable = 'claude', env = process.env, execImpl = execFileSync }) {
+export function callClaudeCli({
+  prompt,
+  model = DEFAULT_CLAUDE_CLI_MODEL,
+  effort = DEFAULT_CLAUDE_CLI_EFFORT,
+  executable = 'claude',
+  env = process.env,
+  execImpl = execFileSync,
+}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-claude-'));
   try {
     const args = ['-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
     if (model) args.push('--model', model);
+    if (effort) args.push('--effort', effort);
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
     const stdout = runCliSubprocess(execImpl, executable, args, {
       cwd: dir,
@@ -314,7 +335,8 @@ export function callClaudeCli({ prompt, model = '', executable = 'claude', env =
       timeout: 300_000,
       maxBuffer: 8 * 1024 * 1024,
     });
-    return { text: String(stdout ?? ''), provider: 'claude-cli', model: model || 'claude-default', usage: null };
+    const label = model || 'claude-default';
+    return { text: String(stdout ?? ''), provider: 'claude-cli', model: effort ? `${label}:${effort}` : label, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -367,7 +389,14 @@ export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl
   if (preferred === 'codex-cli') {
     const executable = resolveCliExecutable('codex', env.CIRCUIT_CODEX_BIN || '', env);
     try {
-      return callCodexCli({ prompt, model: env.CIRCUIT_VERIFIER_MODEL || '', executable, env, execImpl });
+      return callCodexCli({
+        prompt,
+        model: env.CIRCUIT_VERIFIER_MODEL || DEFAULT_CODEX_CLI_MODEL,
+        effort: env.CIRCUIT_VERIFIER_EFFORT || DEFAULT_CODEX_CLI_EFFORT,
+        executable,
+        env,
+        execImpl,
+      });
     } catch (err) {
       if (err?.code === 'ENOENT') {
         throw new Error(`codex CLI not found (tried "${executable}"). Install Codex CLI or set CIRCUIT_CODEX_BIN=/path/to/codex.`);
@@ -378,7 +407,14 @@ export async function invokeReviewerModel({ prompt, env = process.env, fetchImpl
   if (preferred === 'claude-cli') {
     const executable = resolveCliExecutable('claude', env.CIRCUIT_CLAUDE_BIN || '', env);
     try {
-      return callClaudeCli({ prompt, model: env.CIRCUIT_VERIFIER_MODEL || '', executable, env, execImpl });
+      return callClaudeCli({
+        prompt,
+        model: env.CIRCUIT_VERIFIER_MODEL || DEFAULT_CLAUDE_CLI_MODEL,
+        effort: env.CIRCUIT_VERIFIER_EFFORT || DEFAULT_CLAUDE_CLI_EFFORT,
+        executable,
+        env,
+        execImpl,
+      });
     } catch (err) {
       if (err?.code === 'ENOENT') {
         throw new Error(`claude CLI not found (tried "${executable}"). Install Claude Code CLI or set CIRCUIT_CLAUDE_BIN=/path/to/claude.`);
