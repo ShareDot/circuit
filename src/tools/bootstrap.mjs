@@ -344,11 +344,27 @@ export async function runBootstrap(
       recordAction('active-state', 'circuit/active-state', 'would-init', radarIssue ? `radar #${radarIssue}` : 'new radar');
     } else if (radarIssue) {
       const token = env.GH_TOKEN || exec('gh', ['auth', 'token'], { cwd, env });
-      exec(process.execPath, [join(CIRCUIT_ROOT, 'bin', 'circuit.mjs'), 'init', String(radarIssue)], {
-        cwd,
-        env: { ...env, GH_TOKEN: token, CIRCUIT_REPO: repo },
-      });
-      recordAction('active-state', 'circuit/active-state', 'initialized', `radar #${radarIssue}`);
+      try {
+        exec(process.execPath, [join(CIRCUIT_ROOT, 'bin', 'circuit.mjs'), 'init', String(radarIssue)], {
+          cwd,
+          env: { ...env, GH_TOKEN: token, CIRCUIT_REPO: repo },
+        });
+        recordAction('active-state', 'circuit/active-state', 'initialized', `radar #${radarIssue}`);
+      } catch (err) {
+        const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
+        if (/Git Repository is empty|HTTP 409/i.test(detail)) {
+          recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
+          nextSteps.push(
+            'Repository has no commits yet — commit and push the bootstrapped files first:\n'
+            + `    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit" && git push -u origin ${configObj.defaultBranch}`,
+          );
+          nextSteps.push(
+            `Then finish initializing circuit/active-state:\n    GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,
+          );
+        } else {
+          throw err;
+        }
+      }
     }
   }
 

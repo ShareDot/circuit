@@ -132,3 +132,37 @@ test('buildConfigObject produces valid default Circuit config', () => {
   assert.deepEqual(cfg.identities.approverIds, [123]);
   assert.equal(cfg.identities.verifierBotId, 456);
 });
+
+test('runBootstrap defers active-state cleanly when GitHub reports an empty repository (HTTP 409)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'circuit-bootstrap-empty-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/fresh.git'], { cwd: dir });
+
+    const mockExec = (cmd, args) => {
+      if (cmd === 'git') return execFileSync(cmd, args, { encoding: 'utf8' }).trim();
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'user') return '4242';
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'users/circuit-verifier[bot]') return '9999';
+      if (cmd === 'gh' && args[0] === 'label') return '';
+      if (cmd === 'gh' && args[0] === 'api' && args[1].includes('issues?state=open')) return '';
+      if (cmd === 'gh' && args[0] === 'issue' && args[1] === 'create') return 'https://github.com/acme/fresh/issues/1';
+      if (cmd === 'gh' && args[0] === 'auth' && args[1] === 'token') return 'gho_test';
+      if (args.includes('init')) {
+        const err = new Error('Command failed');
+        err.stderr = 'GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)';
+        throw err;
+      }
+      return '';
+    };
+
+    const out = [];
+    const res = await runBootstrap([], { cwd: dir, exec: mockExec, output: (s) => out.push(s) });
+    assert.equal(res.exitCode, 0);
+    const activeAction = res.report.actions.find((a) => a.kind === 'active-state');
+    assert.equal(activeAction.status, 'deferred');
+    assert.equal(res.report.nextSteps.some((s) => s.includes('git push -u origin main')), true);
+    assert.equal(res.report.nextSteps.some((s) => s.includes('circuit init 1')), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
