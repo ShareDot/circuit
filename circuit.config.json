@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "repo": "ShareDot/circuit",
+  "defaultBranch": "main",
+  "sharedPaths": [],
+  "exemptBranches": [
+    "automation/*",
+    "dependabot/*",
+    "renovate/*"
+  ],
+  "identities": {
+    "buildersSlug": "circuit-test-builders",
+    "verifierSlug": "circuit-test-verifier",
+    "verifierBotId": 373026205,
+    "approverIds": [
+      26318004
+    ]
+  },
+  "queue": {
+    "mergeLabel": "merge-queue",
+    "blockedLabel": "merge-queue-blocked",
+    "reverifyLabel": "reverify",
+    "stallLabel": "merge-queue-stalled",
+    "requiredChecks": [
+      "test"
+    ],
+    "queueOnlyChecks": [],
+    "checkWorkflows": {}
+  },
+  "delivery": {
+    "surfaces": {
+      "app": [
+        "src/**"
+      ]
+    },
+    "releaseIssue": null
+  },
+  "prompts": {
+    "mode": "advisory",
+    "effectiveAt": "2026-12-25T05:10:45Z"
+  }
+}

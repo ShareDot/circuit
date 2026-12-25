@@ -1,0 +1,16 @@
+name: Circuit Prompt Link
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: write
+
+jobs:
+  prompt-link:
+    uses: ShareDot/circuit/.github/workflows/prompt-link.yml@main

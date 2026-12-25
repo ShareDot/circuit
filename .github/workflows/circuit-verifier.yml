@@ -1,0 +1,29 @@
+name: Circuit Verifier
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to verify
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    uses: ShareDot/circuit/.github/workflows/verifier.yml@main
+    with:
+      pr_number: ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number || github.event.pull_request.number }}
+      environment: circuit-verifier
+      # Provider options:
+      #   - '' (auto: uses ANTHROPIC_API_KEY or OPENAI_API_KEY on ubuntu-latest)
+      #   - 'anthropic' | 'openai'
+      #   - 'codex-cli' | 'claude-cli' | 'antigravity-cli' (on a self-hosted runner)
+      provider: 'anthropic'
+      runs_on: '["ubuntu-latest"]'
+    secrets: inherit

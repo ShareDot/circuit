@@ -1,0 +1,16 @@
+name: Circuit Delivery Records
+
+on:
+  pull_request_target:
+    types: [closed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+jobs:
+  delivery:
+    uses: ShareDot/circuit/.github/workflows/delivery-record.yml@main
+    secrets: inherit
