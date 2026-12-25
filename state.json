@@ -1,6 +1,6 @@
 {
   "version": 8,
-  "revision": 2,
+  "revision": 3,
   "radarIssue": 1,
   "claims": [
     {
@@ -38,11 +38,32 @@
       "updatedAt": "2026-12-25T05:41:57Z",
       "origin": "https://github.com/ShareDot/circuit/issues/4#issuecomment-8057423992",
       "sessionId": "antigravity-872373da"
+    },
+    {
+      "role": "builder-verifier",
+      "slice": "watch-verifier",
+      "provider": "antigravity",
+      "account": "devbox",
+      "machine": "linux-vm",
+      "paths": [
+        "src/verifier/watch.mjs",
+        "test/verifier-watch.test.mjs",
+        "bin/circuit.mjs",
+        "package.json"
+      ],
+      "issue": 6,
+      "branch": "agent/verifier/watch-verifier",
+      "generation": "7323612b-354c-4075-b144-2ca0c5c985a9",
+      "status": "active",
+      "updatedAt": "2026-12-25T06:47:46Z",
+      "origin": "https://github.com/ShareDot/circuit/issues/6#issuecomment-8058830240",
+      "sessionId": "antigravity-872373da"
     }
   ],
   "applied": [
     "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee",
-    "2b42f508-2c05-4eb3-927c-796dec8e9326"
+    "2b42f508-2c05-4eb3-927c-796dec8e9326",
+    "bc4fd3c2-bc34-4723-9d25-a6694b18efcb"
   ],
   "handoffs": {}
 }
