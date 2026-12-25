@@ -133,14 +133,14 @@ test('buildConfigObject produces valid default Circuit config', () => {
   assert.equal(cfg.identities.verifierBotId, 456);
 });
 
-test('runBootstrap defers active-state cleanly when GitHub reports an empty repository (HTTP 409)', async () => {
+test('runBootstrap defers active-state only for empty repository and rethrows unrelated HTTP 409 conflicts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'circuit-bootstrap-empty-'));
   try {
     execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/fresh.git'], { cwd: dir });
 
-    const mockExec = (cmd, args) => {
-      if (cmd === 'git') return execFileSync(cmd, args, { encoding: 'utf8' }).trim();
+    const makeMockExec = (initStderr) => (cmd, args, opts = {}) => {
+      if (cmd === 'git') return execFileSync(cmd, args, { cwd: opts.cwd || dir, encoding: 'utf8' }).trim();
       if (cmd === 'gh' && args[0] === 'api' && args[1] === 'user') return '4242';
       if (cmd === 'gh' && args[0] === 'api' && args[1] === 'users/circuit-verifier[bot]') return '9999';
       if (cmd === 'gh' && args[0] === 'label') return '';
@@ -149,19 +149,31 @@ test('runBootstrap defers active-state cleanly when GitHub reports an empty repo
       if (cmd === 'gh' && args[0] === 'auth' && args[1] === 'token') return 'gho_test';
       if (args.includes('init')) {
         const err = new Error('Command failed');
-        err.stderr = 'GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)';
+        err.stderr = initStderr;
         throw err;
       }
       return '';
     };
 
-    const out = [];
-    const res = await runBootstrap([], { cwd: dir, exec: mockExec, output: (s) => out.push(s) });
+    const res = await runBootstrap([], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
     assert.equal(res.exitCode, 0);
     const activeAction = res.report.actions.find((a) => a.kind === 'active-state');
     assert.equal(activeAction.status, 'deferred');
     assert.equal(res.report.nextSteps.some((s) => s.includes('git push -u origin main')), true);
     assert.equal(res.report.nextSteps.some((s) => s.includes('circuit init 1')), true);
+
+    await assert.rejects(
+      () => runBootstrap([], {
+        cwd: dir,
+        exec: makeMockExec('GitHub PATCH git/refs/heads/circuit/active-state failed: HTTP 409 reference update conflict'),
+        output: () => {},
+      }),
+      /Command failed/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

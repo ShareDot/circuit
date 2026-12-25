@@ -352,7 +352,7 @@ export async function runBootstrap(
         recordAction('active-state', 'circuit/active-state', 'initialized', `radar #${radarIssue}`);
       } catch (err) {
         const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
-        if (/Git Repository is empty|HTTP 409/i.test(detail)) {
+        if (/Git Repository is empty/i.test(detail)) {
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
             'Repository has no commits yet — commit and push the bootstrapped files first:\n'
