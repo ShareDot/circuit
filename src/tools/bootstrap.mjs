@@ -237,6 +237,7 @@ export async function runBootstrap(
   const configPath = join(cwd, 'circuit.config.json');
   const configObj = buildConfigObject({
     repo,
+    defaultBranch: existingCfg?.defaultBranch || 'main',
     buildersSlug,
     verifierSlug,
     verifierBotId,
@@ -353,10 +354,11 @@ export async function runBootstrap(
       } catch (err) {
         const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
         if (/Git Repository is empty/i.test(detail)) {
+          const quotedBranch = `'${String(configObj.defaultBranch).replace(/'/g, "'\\''")}'`;
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
             'Repository has no commits yet — commit and push the bootstrapped files first:\n'
-            + `    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit" && git push -u origin ${configObj.defaultBranch}`,
+            + `    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit" && git push -u origin ${quotedBranch}`,
           );
           nextSteps.push(
             `Then finish initializing circuit/active-state:\n    GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,

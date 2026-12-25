@@ -163,8 +163,22 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
     assert.equal(res.exitCode, 0);
     const activeAction = res.report.actions.find((a) => a.kind === 'active-state');
     assert.equal(activeAction.status, 'deferred');
-    assert.equal(res.report.nextSteps.some((s) => s.includes('git push -u origin main')), true);
+    assert.equal(res.report.nextSteps.some((s) => s.includes("git push -u origin 'main'")), true);
     assert.equal(res.report.nextSteps.some((s) => s.includes('circuit init 1')), true);
+
+    // Branch names with shell metacharacters are safely single-quoted
+    const existing = JSON.parse(readFileSync(join(dir, 'circuit.config.json'), 'utf8'));
+    existing.defaultBranch = "main;echo'$HOME";
+    writeFileSync(join(dir, 'circuit.config.json'), `${JSON.stringify(existing, null, 2)}\n`);
+    const quotedRes = await runBootstrap([], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
+    assert.equal(
+      quotedRes.report.nextSteps.some((s) => s.includes("git push -u origin 'main;echo'\\''$HOME'")),
+      true,
+    );
 
     await assert.rejects(
       () => runBootstrap([], {
