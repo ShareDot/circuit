@@ -358,8 +358,12 @@ export async function runBootstrap(
           const quotedRefspec = `'${refspec.replace(/'/g, "'\\''")}'`;
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
-            'Repository has no commits yet — commit and push the bootstrapped files first:\n'
-            + `    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit" && git push -u origin ${quotedRefspec}`,
+            'Repository has no commits on origin yet — commit any staged/untracked bootstrap files (skip if already committed):\n'
+            + '    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit"',
+          );
+          nextSteps.push(
+            'Push your initial commit to seed the remote default branch:\n'
+            + `    git push -u origin ${quotedRefspec}`,
           );
           nextSteps.push(
             `Then finish initializing circuit/active-state:\n    GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,

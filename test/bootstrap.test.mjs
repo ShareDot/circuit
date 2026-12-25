@@ -164,8 +164,26 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
     assert.equal(res.exitCode, 0);
     const activeAction = res.report.actions.find((a) => a.kind === 'active-state');
     assert.equal(activeAction.status, 'deferred');
-    assert.equal(res.report.nextSteps.some((s) => s.includes("git push -u origin 'HEAD:refs/heads/main'")), true);
+    const pushStep = res.report.nextSteps.find((s) => s.includes("git push -u origin 'HEAD:refs/heads/main'"));
+    assert.ok(pushStep);
+    assert.equal(pushStep.includes('git commit'), false);
     assert.equal(res.report.nextSteps.some((s) => s.includes('circuit init 1')), true);
+
+    // Clean local repository that already has a commit can still follow the standalone push step
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir });
+    execFileSync('git', ['add', 'circuit.config.json', '.github/workflows'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'initial local commit'], { cwd: dir, stdio: 'ignore' });
+    const cleanLocalRes = await runBootstrap([], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
+    assert.equal(cleanLocalRes.exitCode, 0);
+    assert.equal(cleanLocalRes.report.actions.find((a) => a.kind === 'active-state').status, 'deferred');
+    const cleanPushStep = cleanLocalRes.report.nextSteps.find((s) => s.includes("git push -u origin 'HEAD:refs/heads/main'"));
+    assert.ok(cleanPushStep);
+    assert.equal(cleanPushStep.includes('git commit'), false);
 
     // Branch names with shell metacharacters are safely single-quoted
     const existing = JSON.parse(readFileSync(join(dir, 'circuit.config.json'), 'utf8'));
