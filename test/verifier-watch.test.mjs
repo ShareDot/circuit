@@ -119,7 +119,10 @@ test('sweepRepo and runWatchVerifier --once verify eligible PRs, skip ineligible
       env: {},
       fetchImpl,
       verifyFn,
-      resolveToken: async () => 'ghs_minted',
+      resolveToken: async ({ role }) => {
+        assert.equal(role, 'verifier');
+        return 'ghs_minted';
+      },
       output: (s) => lines.push(s),
     },
   );

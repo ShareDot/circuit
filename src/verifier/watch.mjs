@@ -223,7 +223,7 @@ export async function runWatchVerifier(
   }
 
   const runOneSweep = async () => {
-    const token = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken('verifier', { env, fetchImpl });
+    const token = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', env, fetchImpl });
     const all = [];
     for (const repo of repos) {
       const verifierBotId = cfg?.repo === repo ? cfg.identities.verifierBotId : null;
