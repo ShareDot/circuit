@@ -1,6 +1,6 @@
 {
   "version": 8,
-  "revision": 1,
+  "revision": 2,
   "radarIssue": 1,
   "claims": [
     {
@@ -20,10 +20,29 @@
       "updatedAt": "2026-12-25T05:11:55Z",
       "origin": "https://github.com/ShareDot/circuit/issues/2#issuecomment-8056802503",
       "sessionId": "antigravity-872373da"
+    },
+    {
+      "role": "builder-bootstrap",
+      "slice": "empty-repo-handling",
+      "provider": "antigravity",
+      "account": "devbox",
+      "machine": "linux-vm",
+      "paths": [
+        "src/tools/bootstrap.mjs",
+        "test/bootstrap.test.mjs"
+      ],
+      "issue": 4,
+      "branch": "agent/bootstrap/empty-repo-handling",
+      "generation": "030d76af-5b08-41be-abf8-3999bd99a9fc",
+      "status": "active",
+      "updatedAt": "2026-12-25T05:41:57Z",
+      "origin": "https://github.com/ShareDot/circuit/issues/4#issuecomment-8057423992",
+      "sessionId": "antigravity-872373da"
     }
   ],
   "applied": [
-    "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee"
+    "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee",
+    "2b42f508-2c05-4eb3-927c-796dec8e9326"
   ],
   "handoffs": {}
 }
