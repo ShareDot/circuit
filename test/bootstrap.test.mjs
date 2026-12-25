@@ -136,7 +136,8 @@ test('buildConfigObject produces valid default Circuit config', () => {
 test('runBootstrap defers active-state only for empty repository and rethrows unrelated HTTP 409 conflicts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'circuit-bootstrap-empty-'));
   try {
-    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    // Initialize local repo on `master` while configured defaultBranch is `main`
+    execFileSync('git', ['init', '-b', 'master'], { cwd: dir, stdio: 'ignore' });
     execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/fresh.git'], { cwd: dir });
 
     const makeMockExec = (initStderr) => (cmd, args, opts = {}) => {
@@ -163,7 +164,7 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
     assert.equal(res.exitCode, 0);
     const activeAction = res.report.actions.find((a) => a.kind === 'active-state');
     assert.equal(activeAction.status, 'deferred');
-    assert.equal(res.report.nextSteps.some((s) => s.includes("git push -u origin 'main'")), true);
+    assert.equal(res.report.nextSteps.some((s) => s.includes("git push -u origin 'HEAD:refs/heads/main'")), true);
     assert.equal(res.report.nextSteps.some((s) => s.includes('circuit init 1')), true);
 
     // Branch names with shell metacharacters are safely single-quoted
@@ -176,7 +177,7 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       output: () => {},
     });
     assert.equal(
-      quotedRes.report.nextSteps.some((s) => s.includes("git push -u origin 'main;echo'\\''$HOME'")),
+      quotedRes.report.nextSteps.some((s) => s.includes("git push -u origin 'HEAD:refs/heads/main;echo'\\''$HOME'")),
       true,
     );
 
