@@ -1,8 +1,29 @@
 {
   "version": 8,
-  "revision": 0,
+  "revision": 1,
   "radarIssue": 1,
-  "claims": [],
-  "applied": [],
+  "claims": [
+    {
+      "role": "builder-verifier",
+      "slice": "default-cli-models",
+      "provider": "antigravity",
+      "account": "devbox",
+      "machine": "linux-vm",
+      "paths": [
+        "src/verifier/review-api.mjs",
+        "test/verifier-review-api.test.mjs"
+      ],
+      "issue": 2,
+      "branch": "agent/verifier/default-cli-models",
+      "generation": "e1fbb711-855e-4d03-90ce-e5b785c8a8ea",
+      "status": "active",
+      "updatedAt": "2026-12-25T05:11:55Z",
+      "origin": "https://github.com/ShareDot/circuit/issues/2#issuecomment-8056802503",
+      "sessionId": "antigravity-872373da"
+    }
+  ],
+  "applied": [
+    "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee"
+  ],
   "handoffs": {}
 }
