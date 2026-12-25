@@ -267,6 +267,17 @@ function runCliSubprocess(execImpl, executable, args, options) {
   }
 }
 
+export const VALID_CLI_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+
+function validateCliEffort(effort) {
+  if (!effort) return '';
+  const normalized = String(effort).trim().toLowerCase();
+  if (!VALID_CLI_EFFORTS.includes(normalized)) {
+    throw new Error(`Invalid CIRCUIT_VERIFIER_EFFORT "${effort}"; expected one of: ${VALID_CLI_EFFORTS.join(', ')}`);
+  }
+  return normalized;
+}
+
 /** Run Codex CLI (`codex exec`) in an isolated read-only temp directory using the user's Codex subscription. */
 export function callCodexCli({
   prompt,
@@ -276,6 +287,7 @@ export function callCodexCli({
   env = process.env,
   execImpl = execFileSync,
 }) {
+  const safeEffort = validateCliEffort(effort);
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-codex-'));
   try {
     const schemaPath = path.join(dir, 'schema.json');
@@ -292,7 +304,7 @@ export function callCodexCli({
       '--output-last-message', outPath,
       '--cd', dir,
     ];
-    if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
+    if (safeEffort) args.push('-c', `model_reasoning_effort="${safeEffort}"`);
     if (model) args.push('--model', model);
     args.push('-');
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
@@ -307,7 +319,7 @@ export function callCodexCli({
     let text = '';
     try { text = readFileSync(outPath, 'utf8'); } catch { text = String(stdout ?? ''); }
     const label = model || 'codex-default';
-    return { text, provider: 'codex-cli', model: effort ? `${label}:${effort}` : label, usage: null };
+    return { text, provider: 'codex-cli', model: safeEffort ? `${label}:${safeEffort}` : label, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -322,11 +334,12 @@ export function callClaudeCli({
   env = process.env,
   execImpl = execFileSync,
 }) {
+  const safeEffort = validateCliEffort(effort);
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-claude-'));
   try {
     const args = ['-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];
     if (model) args.push('--model', model);
-    if (effort) args.push('--effort', effort);
+    if (safeEffort) args.push('--effort', safeEffort);
     const fullPrompt = `${SYSTEM_PROMPT}\n\n---\n\n${prompt}`;
     const stdout = runCliSubprocess(execImpl, executable, args, {
       cwd: dir,
@@ -337,7 +350,7 @@ export function callClaudeCli({
       maxBuffer: 8 * 1024 * 1024,
     });
     const label = model || 'claude-default';
-    return { text: String(stdout ?? ''), provider: 'claude-cli', model: effort ? `${label}:${effort}` : label, usage: null };
+    return { text: String(stdout ?? ''), provider: 'claude-cli', model: safeEffort ? `${label}:${safeEffort}` : label, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

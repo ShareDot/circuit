@@ -104,6 +104,27 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
   assert.equal(claude.provider, 'claude-cli');
   assert.equal(claude.model, 'claude-opus-5-5:medium');
 
+  // Explicit model & effort overrides pass through, while malformed effort fails closed before exec
+  const codexOverride = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', CIRCUIT_VERIFIER_MODEL: 'gpt-6.3-pro', CIRCUIT_VERIFIER_EFFORT: 'high' },
+    execImpl: (_cmd, args) => {
+      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.3-pro');
+      assert.equal(args.includes('model_reasoning_effort="high"'), true);
+      return '{"verdict":"PASS","summary":"Override OK","blockers":[],"notes":[]}';
+    },
+  });
+  assert.equal(codexOverride.model, 'gpt-6.3-pro:high');
+
+  await assert.rejects(
+    () => invokeReviewerModel({
+      prompt: 'review this',
+      env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', CIRCUIT_VERIFIER_EFFORT: 'medium"bad' },
+      execImpl: () => { throw new Error('should not spawn codex on malformed effort'); },
+    }),
+    /Invalid CIRCUIT_VERIFIER_EFFORT/,
+  );
+
   const agy = await invokeReviewerModel({
     prompt: 'review this',
     env: { CIRCUIT_VERIFIER_PROVIDER: 'antigravity-cli', GH_TOKEN: 'must_not_leak' },
