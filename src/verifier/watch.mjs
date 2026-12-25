@@ -6,10 +6,11 @@
  *     [--interval 60] [--once] [--dry-run] [--no-require-ci] [--json]
  *
  * Polls open, non-draft PRs across one or more repositories, skips heads that
- * already carry a `verify` commit status or have pending/failing CI, and runs
- * the isolated Verifier (`src/verifier/review-api.mjs`) automatically using
- * local CLI subscriptions (`codex-cli`, `claude-cli`, `antigravity-cli`) or
- * API keys (`anthropic`, `openai`) — no GitHub Actions self-hosted runner needed.
+ * already carry a `verify` commit status or have pending/failing CI (both
+ * Check Runs and Commit Statuses), and runs the isolated Verifier
+ * (`src/verifier/review-api.mjs`) automatically using local CLI subscriptions
+ * (`codex-cli`, `claude-cli`, `antigravity-cli`) or API keys (`anthropic`,
+ * `openai`) — no GitHub Actions self-hosted runner needed.
  */
 
 import { realpathSync } from 'node:fs';
@@ -21,6 +22,7 @@ import { createGitHubClient, verifyPullRequest } from './review-api.mjs';
 
 const VALID_PROVIDERS = ['', 'codex-cli', 'claude-cli', 'antigravity-cli', 'anthropic', 'openai'];
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required']);
+const FAILING_STATUS_STATES = new Set(['failure', 'error']);
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export const USAGE = `Usage: circuit watch-verifier [options]
@@ -83,26 +85,57 @@ export function parseArgs(argv) {
   return opts;
 }
 
+/** Return a map of commit status context -> newest state (GitHub lists statuses newest-first). */
+function latestStatusesByContext(statuses) {
+  const latest = new Map();
+  for (const s of Array.isArray(statuses) ? statuses : []) {
+    const ctx = String(s?.context ?? '');
+    if (ctx && !latest.has(ctx)) latest.set(ctx, String(s?.state ?? '').toLowerCase());
+  }
+  return latest;
+}
+
 /** Decide whether an open PR head is eligible for automatic verification. */
 export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireCi = true }) {
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
-  const verifyStatus = (Array.isArray(statuses) ? statuses : []).find((s) => s?.context === 'verify');
-  if (verifyStatus && (verifyStatus.state === 'success' || verifyStatus.state === 'failure')) {
-    return { eligible: false, reason: 'already-verified', state: verifyStatus.state };
+  const statusByCtx = latestStatusesByContext(statuses);
+  const verifyState = statusByCtx.get('verify');
+  if (verifyState === 'success' || verifyState === 'failure') {
+    return { eligible: false, reason: 'already-verified', state: verifyState };
   }
   if (requireCi) {
     const ciRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter((r) => {
       const name = String(r?.name ?? '').toLowerCase();
       return name !== 'verifier';
     });
-    if (ciRuns.some((r) => r?.status !== 'completed')) {
+    const ciStatusStates = [...statusByCtx.entries()]
+      .filter(([ctx]) => ctx !== 'verify')
+      .map(([, state]) => state);
+
+    if (ciRuns.some((r) => r?.status !== 'completed') || ciStatusStates.includes('pending')) {
       return { eligible: false, reason: 'ci-pending' };
     }
-    if (ciRuns.some((r) => FAILING_CONCLUSIONS.has(String(r?.conclusion ?? '').toLowerCase()))) {
+    if (
+      ciRuns.some((r) => FAILING_CONCLUSIONS.has(String(r?.conclusion ?? '').toLowerCase()))
+      || ciStatusStates.some((state) => FAILING_STATUS_STATES.has(state))
+    ) {
       return { eligible: false, reason: 'ci-failed' };
     }
   }
   return { eligible: true, reason: 'eligible' };
+}
+
+/** Fetch all pages of GitHub Check Runs for a commit SHA. */
+export async function listAllCheckRuns(gh, sha) {
+  const all = [];
+  for (let page = 1; page <= 20; page += 1) {
+    const payload = await gh.request('GET', `/commits/${sha}/check-runs?per_page=100&page=${page}`);
+    const batch = Array.isArray(payload?.check_runs) ? payload.check_runs : [];
+    all.push(...batch);
+    const total = Number(payload?.total_count);
+    if (batch.length < 100 || (Number.isFinite(total) && all.length >= total)) break;
+  }
+  return all;
 }
 
 /** Run one verification sweep over all open PRs in a single repository. */
@@ -130,16 +163,21 @@ export async function sweepRepo({
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'draft' });
       continue;
     }
-    const [statuses, checkRunsPayload] = await Promise.all([
-      gh.paginate(`/commits/${head}/statuses`).catch(() => []),
-      gh.request('GET', `/commits/${head}/check-runs?per_page=100`).catch(() => ({ check_runs: [] })),
-    ]);
-    const decision = classifyPrForWatch({
-      pr,
-      statuses,
-      checkRuns: checkRunsPayload?.check_runs ?? [],
-      requireCi,
-    });
+
+    let statuses;
+    let checkRuns;
+    try {
+      [statuses, checkRuns] = await Promise.all([
+        gh.paginate(`/commits/${head}/statuses`),
+        listAllCheckRuns(gh, head),
+      ]);
+    } catch (err) {
+      // Fail closed when verification history or CI state cannot be determined.
+      results.push({ repo, pr: pr.number, head, action: 'error', error: `eligibility lookup failed: ${err.message}` });
+      continue;
+    }
+
+    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi });
     if (!decision.eligible) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: decision.reason });
       continue;
@@ -148,7 +186,17 @@ export async function sweepRepo({
       results.push({ repo, pr: pr.number, head, action: 'would-verify', reason: 'eligible' });
       continue;
     }
+
     try {
+      // Re-verify the PR head immediately before invoking the model so a concurrent push
+      // cannot bypass the CI gate or be reported under a stale SHA.
+      const currentPr = await gh.request('GET', `/pulls/${pr.number}`);
+      const currentHead = currentPr?.head?.sha ?? '';
+      if (currentHead && currentHead !== head) {
+        results.push({ repo, pr: pr.number, head: currentHead, action: 'skipped', reason: 'head-changed' });
+        continue;
+      }
+
       const verifierEnv = {
         ...env,
         ...(provider ? { CIRCUIT_VERIFIER_PROVIDER: provider } : {}),
@@ -158,20 +206,28 @@ export async function sweepRepo({
       const out = await verifyFn({
         repo,
         prNumber: pr.number,
+        expectedHead: head,
         token,
         verifierBotId,
         env: verifierEnv,
         fetchImpl,
         ...(execImpl ? { execImpl } : {}),
       });
+      const verifiedHead = out?.headSha || head;
+      if (verifiedHead !== head) {
+        results.push({ repo, pr: pr.number, head: verifiedHead, action: 'skipped', reason: 'head-changed' });
+        continue;
+      }
+      const reviewerProvider = out?.provider ?? out?.modelInfo?.provider ?? (provider || 'auto');
+      const reviewerModel = out?.model ?? out?.modelInfo?.model ?? 'default';
       results.push({
         repo,
         pr: pr.number,
-        head,
+        head: verifiedHead,
         action: 'verified',
         verdict: out.result.verdict,
         round: out.round,
-        reviewer: `${out.modelInfo.provider}/${out.modelInfo.model}`,
+        reviewer: `${reviewerProvider}/${reviewerModel}`,
       });
     } catch (err) {
       results.push({ repo, pr: pr.number, head, action: 'error', error: err.message });
@@ -184,11 +240,12 @@ function formatSweepSummary(results, { dryRun = false } = {}) {
   if (!results.length) return `circuit watch-verifier (${dryRun ? 'dry-run' : 'live'}): no open PRs found.`;
   return results
     .map((r) => {
-      const sha7 = String(r.head || '').slice(0, 7);
-      if (r.action === 'verified') return `[verified] ${r.repo}#${r.pr} (${sha7}): ${r.verdict} (round ${r.round}, ${r.reviewer})`;
-      if (r.action === 'would-verify') return `[would-verify] ${r.repo}#${r.pr} (${sha7})`;
-      if (r.action === 'error') return `[error] ${r.repo}#${r.pr} (${sha7}): ${r.error}`;
-      return `[skipped:${r.reason}] ${r.repo}#${r.pr} (${sha7})`;
+      const target = r.pr != null ? `${r.repo}#${r.pr}` : r.repo;
+      const sha7 = r.head ? ` (${String(r.head).slice(0, 7)})` : '';
+      if (r.action === 'verified') return `[verified] ${target}${sha7}: ${r.verdict} (round ${r.round}, ${r.reviewer})`;
+      if (r.action === 'would-verify') return `[would-verify] ${target}${sha7}`;
+      if (r.action === 'error') return `[error] ${target}${sha7}: ${r.error}`;
+      return `[skipped:${r.reason}] ${target}${sha7}`;
     })
     .join('\n');
 }
@@ -229,21 +286,25 @@ export async function runWatchVerifier(
     const all = [];
     for (const repo of repos) {
       const verifierBotId = cfg?.repo === repo ? cfg.identities.verifierBotId : null;
-      const repoResults = await sweepRepo({
-        repo,
-        token,
-        verifierBotId,
-        provider: opts.provider || env.CIRCUIT_VERIFIER_PROVIDER || '',
-        model: opts.model || env.CIRCUIT_VERIFIER_MODEL || '',
-        effort: opts.effort || env.CIRCUIT_VERIFIER_EFFORT || '',
-        requireCi: opts.requireCi,
-        dryRun: opts.dryRun,
-        env,
-        fetchImpl,
-        execImpl,
-        verifyFn,
-      });
-      all.push(...repoResults);
+      try {
+        const repoResults = await sweepRepo({
+          repo,
+          token,
+          verifierBotId,
+          provider: opts.provider || env.CIRCUIT_VERIFIER_PROVIDER || '',
+          model: opts.model || env.CIRCUIT_VERIFIER_MODEL || '',
+          effort: opts.effort || env.CIRCUIT_VERIFIER_EFFORT || '',
+          requireCi: opts.requireCi,
+          dryRun: opts.dryRun,
+          env,
+          fetchImpl,
+          execImpl,
+          verifyFn,
+        });
+        all.push(...repoResults);
+      } catch (err) {
+        all.push({ repo, pr: null, head: '', action: 'error', error: err.message });
+      }
     }
     output(opts.json ? JSON.stringify({ at: new Date().toISOString(), results: all }, null, 2) : formatSweepSummary(all, { dryRun: opts.dryRun }));
     return all;
@@ -256,7 +317,19 @@ export async function runWatchVerifier(
   }
 
   let stopped = false;
-  const stop = () => { stopped = true; };
+  let sleepTimer = null;
+  let wakeSleep = null;
+  const stop = () => {
+    stopped = true;
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+    if (wakeSleep) {
+      wakeSleep();
+      wakeSleep = null;
+    }
+  };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);
 
@@ -267,7 +340,14 @@ export async function runWatchVerifier(
       console.error(`circuit watch-verifier sweep error: ${err.message}`);
     }
     if (stopped) break;
-    await new Promise((resolve) => setTimeout(resolve, opts.intervalSeconds * 1000));
+    await new Promise((resolve) => {
+      wakeSleep = resolve;
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null;
+        wakeSleep = null;
+        resolve();
+      }, opts.intervalSeconds * 1000);
+    });
   }
   return { exitCode: 0, results: [] };
 }
