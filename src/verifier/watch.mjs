@@ -33,6 +33,7 @@ Options:
   --provider <name>       codex-cli | claude-cli | antigravity-cli | anthropic | openai
   --model <name>          Optional reviewer model override
   --effort <level>        Optional reasoning effort override (e.g. low, medium, high)
+  --required-check <name> Required CI check/status name (repeatable; defaults to circuit.config.json queue.requiredChecks)
   --interval <seconds>    Poll interval in seconds (default: 60, range: 15..86400)
   --once                  Run a single sweep and exit (ideal for cron, launchd, or testing)
   --no-require-ci         Verify PRs even while CI checks are pending or failing
@@ -46,6 +47,7 @@ export function parseArgs(argv) {
     provider: '',
     model: '',
     effort: '',
+    requiredChecks: [],
     intervalSeconds: 60,
     once: false,
     requireCi: true,
@@ -66,7 +68,10 @@ export function parseArgs(argv) {
     } else if (flag === '--provider') opts.provider = next().toLowerCase();
     else if (flag === '--model') opts.model = next();
     else if (flag === '--effort') opts.effort = next();
-    else if (flag === '--interval') {
+    else if (flag === '--required-check') {
+      const name = next().trim();
+      if (name) opts.requiredChecks.push(name);
+    } else if (flag === '--interval') {
       const n = Number(next());
       if (!Number.isFinite(n) || n < 15 || n > MAX_INTERVAL_SECONDS) {
         throw new Error(`--interval must be a number between 15 and ${MAX_INTERVAL_SECONDS} seconds`);
@@ -99,7 +104,13 @@ function latestStatusesByContext(statuses) {
 }
 
 /** Decide whether an open PR head is eligible for automatic verification. */
-export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireCi = true }) {
+export function classifyPrForWatch({
+  pr,
+  statuses = [],
+  checkRuns = [],
+  requireCi = true,
+  requiredChecks = [],
+}) {
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
   const statusByCtx = latestStatusesByContext(statuses);
   const verifyState = statusByCtx.get('verify');
@@ -110,8 +121,12 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
     return { eligible: false, reason: 'already-verified', state: verifyState };
   }
   if (requireCi) {
+    const requiredList = Array.isArray(requiredChecks) ? requiredChecks.map((c) => String(c).trim()).filter(Boolean) : [];
+    const requiredLower = new Set(requiredList.map((c) => c.toLowerCase()));
     const ciRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter((r) => {
       const name = String(r?.name ?? '').toLowerCase();
+      // Never ignore a check explicitly listed in requiredChecks.
+      if (requiredLower.has(name)) return true;
       return name !== 'verifier';
     });
     const ciStatusStates = [...statusByCtx.entries()]
@@ -129,6 +144,17 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
       || ciStatusStates.some((state) => FAILING_STATUS_STATES.has(state))
     ) {
       return { eligible: false, reason: 'ci-failed' };
+    }
+    if (requiredList.length > 0) {
+      const observedNames = new Set([
+        ...ciRuns.map((r) => String(r?.name ?? '')),
+        ...[...statusByCtx.keys()].filter((ctx) => ctx !== 'verify'),
+      ]);
+      for (const req of requiredList) {
+        if (!observedNames.has(req)) {
+          return { eligible: false, reason: 'ci-missing', missingCheck: req };
+        }
+      }
     }
   }
   return { eligible: true, reason: 'eligible' };
@@ -166,6 +192,7 @@ export async function sweepRepo({
   model = '',
   effort = '',
   requireCi = true,
+  requiredChecks = [],
   dryRun = false,
   env = process.env,
   fetchImpl = fetch,
@@ -184,19 +211,24 @@ export async function sweepRepo({
     }
 
     let statuses;
-    let checkRuns;
+    let checkRuns = [];
     try {
-      [statuses, checkRuns] = await Promise.all([
-        gh.paginate(`/commits/${head}/statuses`),
-        listAllCheckRuns(gh, head),
-      ]);
+      if (requireCi) {
+        [statuses, checkRuns] = await Promise.all([
+          gh.paginate(`/commits/${head}/statuses`),
+          listAllCheckRuns(gh, head),
+        ]);
+      } else {
+        // When CI gating is disabled, do not depend on the Check Runs API.
+        statuses = await gh.paginate(`/commits/${head}/statuses`);
+      }
     } catch (err) {
       // Fail closed when verification history or CI state cannot be determined.
       results.push({ repo, pr: pr.number, head, action: 'error', error: `eligibility lookup failed: ${err.message}` });
       continue;
     }
 
-    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi });
+    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi, requiredChecks });
     if (!decision.eligible) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: decision.reason });
       continue;
@@ -207,9 +239,12 @@ export async function sweepRepo({
     }
 
     try {
-      // Re-verify the PR state, draft flag, and head SHA immediately before invoking the model
-      // so a concurrent push, draft conversion, or close cannot slip through.
-      const currentPr = await gh.request('GET', `/pulls/${pr.number}`);
+      // Re-verify PR state, draft flag, head SHA, and verify status right before claiming
+      // so overlapping sweeps or concurrent pushes cannot launch duplicate reviews.
+      const [currentPr, latestStatuses] = await Promise.all([
+        gh.request('GET', `/pulls/${pr.number}`),
+        gh.paginate(`/commits/${head}/statuses`),
+      ]);
       if (currentPr?.state && String(currentPr.state).toLowerCase() !== 'open') {
         results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'closed' });
         continue;
@@ -223,6 +258,22 @@ export async function sweepRepo({
         results.push({ repo, pr: pr.number, head: currentHead, action: 'skipped', reason: 'head-changed' });
         continue;
       }
+      const latestVerifyState = latestStatusesByContext(latestStatuses).get('verify');
+      if (latestVerifyState === 'pending') {
+        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'verify-pending' });
+        continue;
+      }
+      if (latestVerifyState === 'success' || latestVerifyState === 'failure') {
+        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'already-verified' });
+        continue;
+      }
+
+      // Claim the head with a pending `verify` status to deter overlapping sweeps.
+      await gh.request('POST', `/statuses/${head}`, {
+        state: 'pending',
+        context: 'verify',
+        description: 'Circuit Verifier review in progress',
+      });
 
       const verifierEnv = {
         ...env,
@@ -313,6 +364,9 @@ export async function runWatchVerifier(
     const all = [];
     for (const repo of repos) {
       const verifierBotId = cfg?.repo === repo ? cfg.identities.verifierBotId : null;
+      const requiredChecks = opts.requiredChecks.length
+        ? opts.requiredChecks
+        : (cfg?.repo === repo ? (cfg.queue?.requiredChecks ?? []) : []);
       try {
         const repoResults = await sweepRepo({
           repo,
@@ -322,6 +376,7 @@ export async function runWatchVerifier(
           model: opts.model || env.CIRCUIT_VERIFIER_MODEL || '',
           effort: opts.effort || env.CIRCUIT_VERIFIER_EFFORT || '',
           requireCi: opts.requireCi,
+          requiredChecks,
           dryRun: opts.dryRun,
           env,
           fetchImpl,
