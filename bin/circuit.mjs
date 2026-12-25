@@ -41,6 +41,7 @@ export function canonicalPath(path, repoRoot = root) {
 const usage = `Circuit (Node 22+): circuit <command> [args]
 Commands:
   status [--json]
+  bootstrap [--repo <owner/repo>] [--dry-run] [--skip-github] [--force]
   doctor [--auth] [--json] [--repo <owner/repo>]
   setup-apps [--role builders|verifier|both] [--org <org>] [--print-manifests]
   my-prs [--json|--markdown] [--role <role>] [--branch <branch>] [--all]
@@ -56,6 +57,12 @@ Configure target repository in circuit.config.json or CIRCUIT_REPO=owner/repo.`;
 export async function run(argv, { api = null, cwd = process.cwd(), output = console.log } = {}) {
   const [command, arg] = argv;
   if (!command || command === '--help' || command === '-h') { output(usage); return; }
+  if (command === 'bootstrap') {
+    const { runBootstrap } = await import('../src/tools/bootstrap.mjs');
+    const res = await runBootstrap(argv.slice(1), { cwd, output });
+    if (res.exitCode) process.exitCode = res.exitCode;
+    return;
+  }
   if (command === 'doctor') {
     const { runDoctor } = await import('../src/tools/doctor.mjs');
     const res = await runDoctor(argv.slice(1), { cwd });

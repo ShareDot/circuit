@@ -75,38 +75,25 @@ gh secret set ANTHROPIC_API_KEY -R "$REPO" --env circuit-verifier -b "$ANTHROPIC
 rm -f .circuit-builders-private-key.pem .circuit-verifier-private-key.pem
 ```
 
-### Step 3 — Add `circuit.config.json` and the 3 Workflows
+### Step 3 — Bootstrap Your Repo in 1 Command
 
-Look up your human GitHub user ID and your Verifier bot ID:
-
-```bash
-gh api user --jq .id
-gh api 'users/my-app-verifier[bot]' --jq .id
-```
-
-Copy [`circuit.config.example.json`](./circuit.config.example.json) to `circuit.config.json` in your repo root and fill in `repo`, `identities.buildersSlug`, `identities.verifierSlug`, `identities.verifierBotId`, `identities.approverIds`, and `queue.requiredChecks` (your CI job name, e.g. `["test"]`).
-
-Copy the three tiny caller workflows from [`templates/workflows/`](./templates/workflows/) into your repo's `.github/workflows/`:
-- `.github/workflows/circuit-verifier.yml`
-- `.github/workflows/circuit-merge-queue.yml`
-- `.github/workflows/circuit-delivery.yml`
-
-Commit and push them to `main`.
-
-### Step 4 — Initialize Radar & `circuit/active-state`
+From your target repository root, run `circuit bootstrap`:
 
 ```bash
-# Create the Radar issue and queue labels:
-gh issue create -R "$REPO" --title "Circuit Radar" --body "<!-- circuit:radar v1 -->"
-gh label create merge-queue         -R "$REPO" --color 0e8a16 --force
-gh label create merge-queue-blocked -R "$REPO" --color d93f0b --force
-
-# Initialize the circuit/active-state branch (replace 1 with your Radar issue number):
-GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init 1
-npx github:ShareDot/circuit status
+npx github:ShareDot/circuit bootstrap \
+  --builders-slug my-app-builders \
+  --verifier-slug my-app-verifier \
+  --required-check test
+# Add --dry-run first to preview every action without writing anything.
 ```
 
-You're live! Open any PR — CI runs, Verifier posts a clean `APPROVED` / `CHANGES_REQUESTED` review + `verify` status, and when a human approver applies the **`merge-queue`** label, Circuit updates the branch, verifies green checks, squash-merges it, and emits `delivery-v1.jsonl`.
+`circuit bootstrap` is **100% idempotent** and automatically:
+1. Auto-detects `repo`, your human `approverIds`, and `verifierBotId`.
+2. Writes `circuit.config.json` and copies the 4 caller workflows (`circuit-verifier.yml`, `circuit-merge-queue.yml`, `circuit-delivery.yml`, `circuit-prompt-link.yml`) into `.github/workflows/`.
+3. Installs the local `.git/hooks/pre-push` merge-queue guard (without overwriting custom hooks unless `--force` is passed).
+4. Creates the queue labels (`merge-queue`, `merge-queue-blocked`, `reverify`, `merge-queue-stalled`), creates the `Circuit Radar` issue, and initializes the `circuit/active-state` orphan branch.
+
+Commit and push `circuit.config.json` + `.github/workflows/circuit-*.yml` to `main` — you're live! Open any PR and CI runs, Verifier posts a clean `APPROVED` / `CHANGES_REQUESTED` review + `verify` status, `prompt-link` verifies prompt lineage, and when a human approver applies **`merge-queue`**, Circuit updates the branch, verifies green checks, squash-merges it, and emits `delivery-v1.jsonl`.
 
 ---
 
@@ -131,6 +118,7 @@ Switch `CIRCUIT_VERIFIER_PROVIDER` between `codex-cli`, `claude-cli`, and `antig
 
 | Command | Description |
 | :--- | :--- |
+| `circuit bootstrap [--dry-run] [--skip-github]` | 1-command idempotent repo setup (config, workflows, hooks, labels, Radar, active-state) |
 | `circuit status [--json]` | Show the live Radar table or raw `state.json` |
 | `circuit claim [--dry-run] <claim.json>` | Atomically claim file paths and branch (checks claim + open-PR overlap) |
 | `circuit heartbeat <claim.json>` | Refresh claim heartbeat timestamp |

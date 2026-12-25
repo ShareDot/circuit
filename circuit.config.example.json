@@ -23,8 +23,8 @@
   },
   "delivery": {
     "surfaces": {
-      "web/": ["web"],
-      "server/": ["server"]
+      "web": ["web/**"],
+      "server": ["server/**"]
     },
     "releaseIssue": null
   },

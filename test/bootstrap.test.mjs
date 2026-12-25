@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import {
+  buildConfigObject,
+  parseArgs,
+  parseGitHubRemote,
+  renderWorkflowTemplate,
+  runBootstrap,
+} from '../src/tools/bootstrap.mjs';
+
+test('parseGitHubRemote handles HTTPS, SSH, and .git suffixes', () => {
+  assert.equal(parseGitHubRemote('https://github.com/acme/widgets.git'), 'acme/widgets');
+  assert.equal(parseGitHubRemote('https://github.com/acme/widgets'), 'acme/widgets');
+  assert.equal(parseGitHubRemote('git@github.com:acme/widgets.git'), 'acme/widgets');
+  assert.equal(parseGitHubRemote('not-a-remote'), '');
+});
+
+test('parseArgs validates flags, providers, and prompts-mode', () => {
+  const opts = parseArgs([
+    '--repo', 'acme/widgets',
+    '--builders-slug', 'acme-builders',
+    '--verifier-slug', 'acme-verifier',
+    '--verifier-provider', 'codex-cli',
+    '--required-check', 'lint',
+    '--required-check', 'test',
+    '--prompts-mode', 'required',
+    '--no-hooks',
+    '--dry-run',
+    '--json',
+  ]);
+  assert.equal(opts.repo, 'acme/widgets');
+  assert.equal(opts.verifierProvider, 'codex-cli');
+  assert.deepEqual(opts.requiredChecks, ['lint', 'test']);
+  assert.equal(opts.promptsMode, 'required');
+  assert.equal(opts.installHooks, false);
+  assert.equal(opts.dryRun, true);
+  assert.equal(opts.json, true);
+
+  assert.throws(() => parseArgs(['--verifier-provider', 'bogus']), /verifier-provider/);
+  assert.throws(() => parseArgs(['--prompts-mode', 'strict']), /prompts-mode/);
+});
+
+test('renderWorkflowTemplate substitutes verifier provider cleanly', () => {
+  const rendered = renderWorkflowTemplate('circuit-verifier.yml', { verifierProvider: 'codex-cli' });
+  assert.match(rendered, /provider: 'codex-cli'/);
+  const defaultRendered = renderWorkflowTemplate('circuit-verifier.yml', { verifierProvider: '' });
+  assert.match(defaultRendered, /provider: ''/);
+});
+
+test('runBootstrap dry-run plans files, workflows, hooks, labels, radar, and active-state without writing', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'circuit-bootstrap-dry-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/acme/widgets.git'], { cwd: dir });
+
+    const calls = [];
+    const mockExec = (cmd, args) => {
+      calls.push([cmd, ...args]);
+      if (cmd === 'git') return execFileSync(cmd, args, { encoding: 'utf8' }).trim();
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'user') return '4242';
+      if (cmd === 'gh' && args[0] === 'api' && args[1] === 'users/circuit-verifier[bot]') return '9999';
+      if (cmd === 'gh' && args[0] === 'api' && args[1].includes('issues?state=open')) return '';
+      throw new Error(`unexpected mutating call in dry-run: ${cmd} ${args.join(' ')}`);
+    };
+
+    const lines = [];
+    const res = await runBootstrap(['--dry-run', '--json'], { cwd: dir, exec: mockExec, output: (s) => lines.push(s) });
+    assert.equal(res.exitCode, 0);
+    const report = JSON.parse(lines.join('\n'));
+    assert.equal(report.repo, 'acme/widgets');
+    assert.deepEqual(report.identities.approverIds, [4242]);
+    assert.equal(report.identities.verifierBotId, 9999);
+    assert.equal(existsSync(join(dir, 'circuit.config.json')), false);
+    assert.equal(existsSync(join(dir, '.github', 'workflows', 'circuit-verifier.yml')), false);
+    assert.equal(report.actions.some((a) => a.kind === 'workflow' && a.target.endsWith('circuit-prompt-link.yml') && a.status === 'would-write'), true);
+    assert.equal(report.actions.some((a) => a.kind === 'radar' && a.status === 'would-create'), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runBootstrap writes config, workflows, and pre-push hook idempotently and respects existing files', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'circuit-bootstrap-apply-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:acme/widgets.git'], { cwd: dir });
+
+    const lines = [];
+    const first = await runBootstrap([
+      '--skip-github',
+      '--builders-slug', 'acme-builders',
+      '--verifier-slug', 'acme-verifier',
+      '--verifier-provider', 'openai',
+      '--required-check', 'ci',
+      '--prompts-mode', 'required',
+    ], { cwd: dir, output: (s) => lines.push(s) });
+
+    assert.equal(first.exitCode, 0);
+    const cfg = JSON.parse(readFileSync(join(dir, 'circuit.config.json'), 'utf8'));
+    assert.equal(cfg.repo, 'acme/widgets');
+    assert.equal(cfg.identities.buildersSlug, 'acme-builders');
+    assert.equal(cfg.identities.verifierSlug, 'acme-verifier');
+    assert.deepEqual(cfg.queue.requiredChecks, ['ci']);
+    assert.equal(cfg.prompts.mode, 'required');
+    assert.match(readFileSync(join(dir, '.github', 'workflows', 'circuit-verifier.yml'), 'utf8'), /provider: 'openai'/);
+    assert.equal(existsSync(join(dir, '.github', 'workflows', 'circuit-prompt-link.yml')), true);
+    assert.match(readFileSync(join(dir, '.git', 'hooks', 'pre-push'), 'utf8'), /pre-push-queue-guard\.mjs/);
+
+    // Second run without --force skips existing files cleanly
+    const second = await runBootstrap(['--skip-github'], { cwd: dir, output: () => {} });
+    assert.equal(second.report.actions.find((a) => a.target === 'circuit.config.json').status, 'skipped');
+    assert.equal(second.report.actions.find((a) => a.target === '.github/workflows/circuit-verifier.yml').status, 'skipped');
+
+    // Custom pre-push hook is preserved unless --force is passed
+    writeFileSync(join(dir, '.git', 'hooks', 'pre-push'), '#!/usr/bin/env bash\necho custom\n');
+    const third = await runBootstrap(['--skip-github'], { cwd: dir, output: () => {} });
+    assert.equal(third.report.actions.find((a) => a.kind === 'hook').status, 'skipped');
+    assert.match(readFileSync(join(dir, '.git', 'hooks', 'pre-push'), 'utf8'), /echo custom/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('buildConfigObject produces valid default Circuit config', () => {
+  const cfg = buildConfigObject({ repo: 'acme/app', approverIds: [123], verifierBotId: 456 });
+  assert.equal(cfg.version, 1);
+  assert.equal(cfg.repo, 'acme/app');
+  assert.deepEqual(cfg.identities.approverIds, [123]);
+  assert.equal(cfg.identities.verifierBotId, 456);
+});
