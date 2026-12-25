@@ -31,6 +31,7 @@ test('parseArgs validates repos, provider, interval, and boolean flags', () => {
   assert.equal(opts.json, true);
 
   assert.throws(() => parseArgs(['--interval', '5']), /interval/);
+  assert.throws(() => parseArgs(['--interval', '2147484']), /interval/);
   assert.throws(() => parseArgs(['--provider', 'invalid']), /provider/);
   assert.throws(() => parseArgs(['--repos', 'bad-slug']), /invalid repository slug/);
 });
@@ -46,12 +47,21 @@ test('classifyPrForWatch evaluates drafts, pending/completed verify status, chec
     classifyPrForWatch({ pr, statuses: [{ context: 'verify', state: 'success' }] }),
     { eligible: false, reason: 'already-verified', state: 'success' },
   );
+  // Empty CI checks/statuses -> ci-missing (do not review before CI registers)
+  assert.deepEqual(
+    classifyPrForWatch({ pr, statuses: [], checkRuns: [] }),
+    { eligible: false, reason: 'ci-missing' },
+  );
   assert.deepEqual(
     classifyPrForWatch({ pr, checkRuns: [{ name: 'test', status: 'in_progress', conclusion: null }] }),
     { eligible: false, reason: 'ci-pending' },
   );
   assert.deepEqual(
     classifyPrForWatch({ pr, checkRuns: [{ name: 'test', status: 'completed', conclusion: 'failure' }] }),
+    { eligible: false, reason: 'ci-failed' },
+  );
+  assert.deepEqual(
+    classifyPrForWatch({ pr, checkRuns: [{ name: 'test', status: 'completed', conclusion: 'stale' }] }),
     { eligible: false, reason: 'ci-failed' },
   );
   // Commit-status-based CI: pending or failure blocks, newer success supersedes older failure
@@ -84,7 +94,7 @@ test('classifyPrForWatch evaluates drafts, pending/completed verify status, chec
     }),
     { eligible: true, reason: 'eligible' },
   );
-  // --no-require-ci bypasses pending/failed CI
+  // --no-require-ci bypasses missing/pending/failed CI
   assert.deepEqual(
     classifyPrForWatch({
       pr,
@@ -96,14 +106,15 @@ test('classifyPrForWatch evaluates drafts, pending/completed verify status, chec
   );
 });
 
-test('listAllCheckRuns fails closed when pagination reaches maxPages with more runs remaining', async () => {
+test('listAllCheckRuns fails closed on maxPages truncation and on short pages with higher total_count', async () => {
   const fullPage = Array.from({ length: 100 }, (_, i) => ({ name: `c-${i}`, status: 'completed', conclusion: 'success' }));
-  const gh = {
-    request: async () => ({ total_count: 350, check_runs: fullPage }),
-  };
   await assert.rejects(
-    () => listAllCheckRuns(gh, 'a'.repeat(40), { maxPages: 2 }),
+    () => listAllCheckRuns({ request: async () => ({ total_count: 350, check_runs: fullPage }) }, 'a'.repeat(40), { maxPages: 2 }),
     /check-runs pagination truncated after 2 pages/,
+  );
+  await assert.rejects(
+    () => listAllCheckRuns({ request: async () => ({ total_count: 5, check_runs: [{ name: 'c-1', status: 'completed', conclusion: 'success' }] }) }, 'a'.repeat(40)),
+    /check-runs pagination incomplete: fetched 1 of 5/,
   );
 });
 

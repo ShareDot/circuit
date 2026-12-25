@@ -21,8 +21,9 @@ import { resolveRoleToken } from '../auth/token-provider.mjs';
 import { createGitHubClient, verifyPullRequest } from './review-api.mjs';
 
 const VALID_PROVIDERS = ['', 'codex-cli', 'claude-cli', 'antigravity-cli', 'anthropic', 'openai'];
-const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required']);
+const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'stale']);
 const FAILING_STATUS_STATES = new Set(['failure', 'error']);
+const MAX_INTERVAL_SECONDS = 86_400;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export const USAGE = `Usage: circuit watch-verifier [options]
@@ -32,7 +33,7 @@ Options:
   --provider <name>       codex-cli | claude-cli | antigravity-cli | anthropic | openai
   --model <name>          Optional reviewer model override
   --effort <level>        Optional reasoning effort override (e.g. low, medium, high)
-  --interval <seconds>    Poll interval in seconds (default: 60, minimum: 15)
+  --interval <seconds>    Poll interval in seconds (default: 60, range: 15..86400)
   --once                  Run a single sweep and exit (ideal for cron, launchd, or testing)
   --no-require-ci         Verify PRs even while CI checks are pending or failing
   --dry-run               Report eligible PRs without invoking the Verifier model
@@ -67,7 +68,9 @@ export function parseArgs(argv) {
     else if (flag === '--effort') opts.effort = next();
     else if (flag === '--interval') {
       const n = Number(next());
-      if (!Number.isFinite(n) || n < 15) throw new Error('--interval must be a number >= 15 seconds');
+      if (!Number.isFinite(n) || n < 15 || n > MAX_INTERVAL_SECONDS) {
+        throw new Error(`--interval must be a number between 15 and ${MAX_INTERVAL_SECONDS} seconds`);
+      }
       opts.intervalSeconds = Math.floor(n);
     } else if (flag === '--once') opts.once = true;
     else if (flag === '--no-require-ci') opts.requireCi = false;
@@ -115,6 +118,9 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
       .filter(([ctx]) => ctx !== 'verify')
       .map(([, state]) => state);
 
+    if (ciRuns.length === 0 && ciStatusStates.length === 0) {
+      return { eligible: false, reason: 'ci-missing' };
+    }
     if (ciRuns.some((r) => r?.status !== 'completed') || ciStatusStates.includes('pending')) {
       return { eligible: false, reason: 'ci-pending' };
     }
@@ -128,7 +134,7 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
   return { eligible: true, reason: 'eligible' };
 }
 
-/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed if truncated. */
+/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed if truncated or incomplete. */
 export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
   const all = [];
   for (let page = 1; page <= maxPages; page += 1) {
@@ -136,10 +142,16 @@ export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
     const batch = Array.isArray(payload?.check_runs) ? payload.check_runs : [];
     all.push(...batch);
     const total = Number(payload?.total_count);
-    const moreRemain = batch.length === 100 && (!Number.isFinite(total) || all.length < total);
-    if (!moreRemain) return all;
+    const hasTotal = Number.isFinite(total);
+    if (batch.length < 100) {
+      if (hasTotal && all.length < total) {
+        throw new Error(`check-runs pagination incomplete: fetched ${all.length} of ${total}`);
+      }
+      return all;
+    }
+    if (hasTotal && all.length >= total) return all;
     if (page === maxPages) {
-      throw new Error(`check-runs pagination truncated after ${maxPages} pages (${all.length} fetched${Number.isFinite(total) ? ` of ${total}` : ''})`);
+      throw new Error(`check-runs pagination truncated after ${maxPages} pages (${all.length} fetched${hasTotal ? ` of ${total}` : ''})`);
     }
   }
   return all;
