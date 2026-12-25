@@ -121,7 +121,7 @@ test('sweepRepo and runWatchVerifier --once verify eligible PRs, skip ineligible
       verifyFn,
       resolveToken: async ({ role }) => {
         assert.equal(role, 'verifier');
-        return 'ghs_minted';
+        return { token: 'ghs_minted', provider: 'github-app' };
       },
       output: (s) => lines.push(s),
     },

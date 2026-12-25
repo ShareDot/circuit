@@ -223,7 +223,9 @@ export async function runWatchVerifier(
   }
 
   const runOneSweep = async () => {
-    const token = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', env, fetchImpl });
+    const resolved = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', env, fetchImpl });
+    const token = typeof resolved === 'string' ? resolved : resolved?.token;
+    if (!token) throw new Error('Failed to resolve verifier GitHub token');
     const all = [];
     for (const repo of repos) {
       const verifierBotId = cfg?.repo === repo ? cfg.identities.verifierBotId : null;
