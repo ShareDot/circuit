@@ -49,6 +49,7 @@ Commands:
   prompt record --issue <n> --kind <kind> [--target <t>]... [--origin <url>] --file <words.md>
   prompt-link [--effective-at <iso>] [--trial-pr <n>]...
   stats <delivery-v1.jsonl> [--markdown|--json] [--merged-only] [--since <iso>]
+  watch-verifier --repos <a/b,...> --provider <name> [--once] [--dry-run] [--interval <sec>]
   check-prs [--json] [--exclude-branch <branch>] <path...>
   sync | init <existing-radar-number> | activate <coordination-head>
   claim [--dry-run] <input.json> | heartbeat | release | handoff | resume <input.json>
@@ -104,6 +105,12 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
     const { runCli } = await import('../src/delivery/stats.mjs');
     const code = runCli(argv.slice(1), { output });
     if (code) process.exitCode = code;
+    return;
+  }
+  if (command === 'watch-verifier') {
+    const { runWatchVerifier } = await import('../src/verifier/watch.mjs');
+    const res = await runWatchVerifier(argv.slice(1), { cwd, output });
+    if (res.exitCode) process.exitCode = res.exitCode;
     return;
   }
   const cfg = loadConfig({ cwd });
