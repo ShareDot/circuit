@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   classifyPrForWatch,
+  listAllCheckRuns,
   parseArgs,
   runWatchVerifier,
   sweepRepo,
@@ -11,7 +12,7 @@ test('parseArgs validates repos, provider, interval, and boolean flags', () => {
   const opts = parseArgs([
     '--repos', 'acme/app,acme/web',
     '--provider', 'codex-cli',
-    '--model', 'gpt-6.1-sol',
+    '--model', 'gpt-6.2-sol',
     '--effort', 'medium',
     '--interval', '30',
     '--once',
@@ -21,7 +22,7 @@ test('parseArgs validates repos, provider, interval, and boolean flags', () => {
   ]);
   assert.deepEqual(opts.repos, ['acme/app', 'acme/web']);
   assert.equal(opts.provider, 'codex-cli');
-  assert.equal(opts.model, 'gpt-6.1-sol');
+  assert.equal(opts.model, 'gpt-6.2-sol');
   assert.equal(opts.effort, 'medium');
   assert.equal(opts.intervalSeconds, 30);
   assert.equal(opts.once, true);
@@ -34,9 +35,13 @@ test('parseArgs validates repos, provider, interval, and boolean flags', () => {
   assert.throws(() => parseArgs(['--repos', 'bad-slug']), /invalid repository slug/);
 });
 
-test('classifyPrForWatch evaluates drafts, verify status, check-runs, and latest commit-status CI per context', () => {
+test('classifyPrForWatch evaluates drafts, pending/completed verify status, check-runs, and latest commit-status CI per context', () => {
   const pr = { number: 1, draft: false, head: { sha: 'a'.repeat(40) } };
   assert.deepEqual(classifyPrForWatch({ pr: { ...pr, draft: true } }), { eligible: false, reason: 'draft' });
+  assert.deepEqual(
+    classifyPrForWatch({ pr, statuses: [{ context: 'verify', state: 'pending' }] }),
+    { eligible: false, reason: 'verify-pending', state: 'pending' },
+  );
   assert.deepEqual(
     classifyPrForWatch({ pr, statuses: [{ context: 'verify', state: 'success' }] }),
     { eligible: false, reason: 'already-verified', state: 'success' },
@@ -91,13 +96,26 @@ test('classifyPrForWatch evaluates drafts, verify status, check-runs, and latest
   );
 });
 
-test('sweepRepo fails closed on lookup errors, paginates check-runs, guards changed heads, and isolates per-PR verifier errors', async () => {
+test('listAllCheckRuns fails closed when pagination reaches maxPages with more runs remaining', async () => {
+  const fullPage = Array.from({ length: 100 }, (_, i) => ({ name: `c-${i}`, status: 'completed', conclusion: 'success' }));
+  const gh = {
+    request: async () => ({ total_count: 350, check_runs: fullPage }),
+  };
+  await assert.rejects(
+    () => listAllCheckRuns(gh, 'a'.repeat(40), { maxPages: 2 }),
+    /check-runs pagination truncated after 2 pages/,
+  );
+});
+
+test('sweepRepo fails closed on lookup errors, paginates check-runs, guards changed/closed/draft PRs, and isolates per-PR verifier errors', async () => {
   const prs = [
     { number: 1, draft: false, head: { sha: '1'.repeat(40) } }, // status lookup fails -> fail closed
     { number: 2, draft: false, head: { sha: '2'.repeat(40) } }, // failing check-run on page 2 -> ci-failed
     { number: 3, draft: false, head: { sha: '3'.repeat(40) } }, // head changes before verify -> head-changed
     { number: 4, draft: false, head: { sha: '4'.repeat(40) } }, // verifyFn throws -> error
     { number: 5, draft: false, head: { sha: '5'.repeat(40) } }, // eligible -> PASS
+    { number: 6, draft: false, head: { sha: '6'.repeat(40) } }, // converted to draft before verify -> draft
+    { number: 7, draft: false, head: { sha: '7'.repeat(40) } }, // closed before verify -> closed
   ];
   const hundredGreen = Array.from({ length: 100 }, (_, i) => ({ name: `c-${i}`, status: 'completed', conclusion: 'success' }));
 
@@ -114,9 +132,11 @@ test('sweepRepo fails closed on lookup errors, paginates check-runs, guards chan
     if (url.includes('/check-runs')) {
       return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] }) };
     }
-    if (url.endsWith('/pulls/3')) return { ok: true, status: 200, json: async () => ({ number: 3, head: { sha: '9'.repeat(40) } }) };
-    if (url.endsWith('/pulls/4')) return { ok: true, status: 200, json: async () => ({ number: 4, head: { sha: '4'.repeat(40) } }) };
-    if (url.endsWith('/pulls/5')) return { ok: true, status: 200, json: async () => ({ number: 5, head: { sha: '5'.repeat(40) } }) };
+    if (url.endsWith('/pulls/3')) return { ok: true, status: 200, json: async () => ({ number: 3, state: 'open', draft: false, head: { sha: '9'.repeat(40) } }) };
+    if (url.endsWith('/pulls/4')) return { ok: true, status: 200, json: async () => ({ number: 4, state: 'open', draft: false, head: { sha: '4'.repeat(40) } }) };
+    if (url.endsWith('/pulls/5')) return { ok: true, status: 200, json: async () => ({ number: 5, state: 'open', draft: false, head: { sha: '5'.repeat(40) } }) };
+    if (url.endsWith('/pulls/6')) return { ok: true, status: 200, json: async () => ({ number: 6, state: 'open', draft: true, head: { sha: '6'.repeat(40) } }) };
+    if (url.endsWith('/pulls/7')) return { ok: true, status: 200, json: async () => ({ number: 7, state: 'closed', draft: false, head: { sha: '7'.repeat(40) } }) };
     throw new Error(`unexpected fetch ${url}`);
   };
 
@@ -130,7 +150,7 @@ test('sweepRepo fails closed on lookup errors, paginates check-runs, guards chan
       round: 1,
       result: { verdict: 'PASS' },
       provider: 'codex-cli',
-      model: 'gpt-6.1-sol:medium',
+      model: 'gpt-6.2-sol:medium',
     };
   };
 
@@ -149,7 +169,9 @@ test('sweepRepo fails closed on lookup errors, paginates check-runs, guards chan
   assert.equal(results.find((r) => r.pr === 4).action, 'error');
   assert.match(results.find((r) => r.pr === 4).error, /model timeout/);
   assert.equal(results.find((r) => r.pr === 5).action, 'verified');
-  assert.equal(results.find((r) => r.pr === 5).reviewer, 'codex-cli/gpt-6.1-sol:medium');
+  assert.equal(results.find((r) => r.pr === 5).reviewer, 'codex-cli/gpt-6.2-sol:medium');
+  assert.equal(results.find((r) => r.pr === 6).reason, 'draft');
+  assert.equal(results.find((r) => r.pr === 7).reason, 'closed');
   assert.deepEqual(called.map((c) => c.prNumber), [4, 5]);
 });
 
@@ -163,7 +185,7 @@ test('runWatchVerifier isolates repository failures so subsequent repos still ru
     if (url.includes('/check-runs')) {
       return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] }) };
     }
-    if (url.endsWith('/pulls/7')) return { ok: true, status: 200, json: async () => ({ number: 7, head: { sha: '7'.repeat(40) } }) };
+    if (url.endsWith('/pulls/7')) return { ok: true, status: 200, json: async () => ({ number: 7, state: 'open', draft: false, head: { sha: '7'.repeat(40) } }) };
     throw new Error(`unexpected fetch ${url}`);
   };
 
@@ -183,7 +205,7 @@ test('runWatchVerifier isolates repository failures so subsequent repos still ru
         round: 1,
         result: { verdict: 'PASS' },
         provider: 'codex-cli',
-        model: 'gpt-6.1-sol:medium',
+        model: 'gpt-6.2-sol:medium',
       }),
       output: (s) => lines.push(s),
     },

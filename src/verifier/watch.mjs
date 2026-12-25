@@ -100,6 +100,9 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
   const statusByCtx = latestStatusesByContext(statuses);
   const verifyState = statusByCtx.get('verify');
+  if (verifyState === 'pending') {
+    return { eligible: false, reason: 'verify-pending', state: 'pending' };
+  }
   if (verifyState === 'success' || verifyState === 'failure') {
     return { eligible: false, reason: 'already-verified', state: verifyState };
   }
@@ -125,15 +128,19 @@ export function classifyPrForWatch({ pr, statuses = [], checkRuns = [], requireC
   return { eligible: true, reason: 'eligible' };
 }
 
-/** Fetch all pages of GitHub Check Runs for a commit SHA. */
-export async function listAllCheckRuns(gh, sha) {
+/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed if truncated. */
+export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
   const all = [];
-  for (let page = 1; page <= 20; page += 1) {
+  for (let page = 1; page <= maxPages; page += 1) {
     const payload = await gh.request('GET', `/commits/${sha}/check-runs?per_page=100&page=${page}`);
     const batch = Array.isArray(payload?.check_runs) ? payload.check_runs : [];
     all.push(...batch);
     const total = Number(payload?.total_count);
-    if (batch.length < 100 || (Number.isFinite(total) && all.length >= total)) break;
+    const moreRemain = batch.length === 100 && (!Number.isFinite(total) || all.length < total);
+    if (!moreRemain) return all;
+    if (page === maxPages) {
+      throw new Error(`check-runs pagination truncated after ${maxPages} pages (${all.length} fetched${Number.isFinite(total) ? ` of ${total}` : ''})`);
+    }
   }
   return all;
 }
@@ -188,9 +195,17 @@ export async function sweepRepo({
     }
 
     try {
-      // Re-verify the PR head immediately before invoking the model so a concurrent push
-      // cannot bypass the CI gate or be reported under a stale SHA.
+      // Re-verify the PR state, draft flag, and head SHA immediately before invoking the model
+      // so a concurrent push, draft conversion, or close cannot slip through.
       const currentPr = await gh.request('GET', `/pulls/${pr.number}`);
+      if (currentPr?.state && String(currentPr.state).toLowerCase() !== 'open') {
+        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'closed' });
+        continue;
+      }
+      if (currentPr?.draft) {
+        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'draft' });
+        continue;
+      }
       const currentHead = currentPr?.head?.sha ?? '';
       if (currentHead && currentHead !== head) {
         results.push({ repo, pr: pr.number, head: currentHead, action: 'skipped', reason: 'head-changed' });
