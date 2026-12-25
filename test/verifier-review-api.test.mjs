@@ -78,14 +78,15 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       assert.equal(args[0], 'exec');
       assert.equal(args.includes('--ignore-user-config'), true);
       assert.equal(args.includes('--sandbox'), true);
-      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.1-sol');
+      assert.equal(args.includes('approval_policy="never"'), true);
+      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.2-sol');
       assert.equal(args.includes('model_reasoning_effort="medium"'), true);
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Codex CLI OK","blockers":[],"notes":[]}';
     },
   });
   assert.equal(codex.provider, 'codex-cli');
-  assert.equal(codex.model, 'gpt-6.1-sol:medium');
+  assert.equal(codex.model, 'gpt-6.2-sol:medium');
 
   const claude = await invokeReviewerModel({
     prompt: 'review this',

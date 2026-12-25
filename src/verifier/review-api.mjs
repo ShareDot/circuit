@@ -21,7 +21,7 @@ import { verdictsIn } from '../lib/verify-pr-history.mjs';
 export const DEFAULT_MAX_DIFF_CHARS = 60_000;
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-20250514';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4.1';
-export const DEFAULT_CODEX_CLI_MODEL = 'gpt-6.1-sol';
+export const DEFAULT_CODEX_CLI_MODEL = 'gpt-6.2-sol';
 export const DEFAULT_CODEX_CLI_EFFORT = 'medium';
 export const DEFAULT_CLAUDE_CLI_MODEL = 'claude-opus-5-5';
 export const DEFAULT_CLAUDE_CLI_EFFORT = 'medium';
@@ -287,6 +287,7 @@ export function callCodexCli({
       '--ephemeral',
       '--skip-git-repo-check',
       '--sandbox', 'read-only',
+      '-c', 'approval_policy="never"',
       '--output-schema', schemaPath,
       '--output-last-message', outPath,
       '--cd', dir,
