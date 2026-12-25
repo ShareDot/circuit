@@ -48,6 +48,7 @@ Commands:
   reap-report [--json|--markdown] [--stale-hours <n>]
   prompt record --issue <n> --kind <kind> [--target <t>]... [--origin <url>] --file <words.md>
   prompt-link [--effective-at <iso>] [--trial-pr <n>]...
+  stats <delivery-v1.jsonl> [--markdown|--json] [--merged-only] [--since <iso>]
   check-prs [--json] [--exclude-branch <branch>] <path...>
   sync | init <existing-radar-number> | activate <coordination-head>
   claim [--dry-run] <input.json> | heartbeat | release | handoff | resume <input.json>
@@ -96,6 +97,12 @@ export async function run(argv, { api = null, cwd = process.cwd(), output = cons
   if (command === 'prompt-link') {
     const { runCli } = await import('../src/prompts/link.mjs');
     const code = await runCli(argv.slice(1), { cwd, log: output });
+    if (code) process.exitCode = code;
+    return;
+  }
+  if (command === 'stats') {
+    const { runCli } = await import('../src/delivery/stats.mjs');
+    const code = runCli(argv.slice(1), { output });
     if (code) process.exitCode = code;
     return;
   }

@@ -127,6 +127,7 @@ Switch `CIRCUIT_VERIFIER_PROVIDER` between `codex-cli`, `claude-cli`, and `antig
 | `circuit reap-report [--markdown]` | Report-only audit of claims whose PRs have merged or closed |
 | `circuit prompt record --issue <n> --kind <k> --file <f>` | Idempotently record a canonical `circuit:prompt v1` comment on an issue |
 | `circuit prompt-link [--effective-at <iso>]` | Evaluate open PRs against issue prompt records and post `prompt-link` statuses |
+| `circuit stats <delivery-v1.jsonl> [--markdown\|--json]` | Compute Prompt→Outcome scorecard (first-pass rate, rounds, merge time, surfaces) |
 | `circuit doctor [--auth]` | Verify Node 22+, Git, `gh`, worktree, pre-push hook, and active-state |
 | `circuit setup-apps [--org <org>] [--print-manifests]` | Local GitHub App Manifest wizard for `builders` + `verifier` Apps |
 | `circuit-token <builders\|verifier> -- <cmd>` | Run a command with a short-lived scoped GitHub App token (never prints tokens) |

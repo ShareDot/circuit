@@ -19,7 +19,8 @@
     "./verifier": "./src/verifier/review-api.mjs",
     "./auth": "./src/auth/token-provider.mjs",
     "./prompts": "./src/prompts/record.mjs",
-    "./prompt-link": "./src/prompts/link.mjs"
+    "./prompt-link": "./src/prompts/link.mjs",
+    "./stats": "./src/delivery/stats.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
