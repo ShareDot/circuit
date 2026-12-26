@@ -218,10 +218,7 @@ export function classifyPrForWatch({
       return true;
     });
     const ciStatusByCtx = latestCiStatusEntriesByContext(statuses, verifierBotId);
-    // Ignore untrusted `verify` statuses unless `verify` is explicitly requested as a required CI check.
-    const includeNonVerifierVerify = requiredLower.has('verify');
-    const ciStatusEntries = [...ciStatusByCtx.entries()]
-      .filter(([ctx]) => ctx !== 'verify' || includeNonVerifierVerify);
+    const ciStatusEntries = [...ciStatusByCtx.entries()];
     const ciStatusStates = ciStatusEntries.map(([, entry]) => entry.state);
 
     if (ciRuns.length === 0 && ciStatusStates.length === 0) {
@@ -261,11 +258,50 @@ function isProcessAlive(pid) {
   }
 }
 
+/** Redact common API keys and bearer tokens before emitting errors to logs or JSON output. */
+export function sanitizeErrorMessage(message) {
+  return String(message ?? '')
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[psou]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g, '[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1[REDACTED]');
+}
+
+function createLockHandle(lockPath, ownerRecord) {
+  const fd = openSync(lockPath, 'wx');
+  try {
+    writeFileSync(fd, ownerRecord, 'utf8');
+  } catch (writeErr) {
+    closeSync(fd);
+    rmSync(lockPath, { force: true });
+    throw writeErr;
+  }
+  closeSync(fd);
+  const touch = () => {
+    try {
+      if (readFileSync(lockPath, 'utf8') === ownerRecord) {
+        const now = new Date();
+        utimesSync(lockPath, now, now);
+      }
+    } catch {
+      // Ignore best-effort heartbeat errors.
+    }
+  };
+  const release = () => {
+    try {
+      if (readFileSync(lockPath, 'utf8') === ownerRecord) {
+        rmSync(lockPath, { force: true });
+      }
+    } catch {
+      // Lock already removed or replaced.
+    }
+  };
+  return { release, touch, lockPath };
+}
+
 /**
  * Acquire an exclusive local lockfile for `(repo, sha)` to prevent overlapping
  * sweeps on this host from duplicating work. Each lockfile records `<pid>:<token>`
- * and a live owner's lock is never evicted even if a review runs past `staleMs`.
- * Returns `{ release, touch }` or `null` when already locked.
+ * and a live owner's lock is never evicted. Dead-PID stale reclamation is serialized
+ * behind an exclusive `.gc` mutex so concurrent reclaimers cannot delete a new owner's lock.
  */
 export function acquireHeadLock(
   lockDir,
@@ -277,75 +313,80 @@ export function acquireHeadLock(
   mkdirSync(lockDir, { recursive: true });
   const key = createHash('sha256').update(`${String(repo).toLowerCase()}:${sha}`).digest('hex').slice(0, 24);
   const lockPath = join(lockDir, `${key}.lock`);
+  const gcLockPath = `${lockPath}.gc`;
   const ownerRecord = `${pid}:${randomUUID()}`;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = openSync(lockPath, 'wx');
-      try {
-        writeFileSync(fd, ownerRecord, 'utf8');
-      } catch (writeErr) {
-        closeSync(fd);
-        rmSync(lockPath, { force: true });
-        throw writeErr;
-      }
-      closeSync(fd);
-      const touch = () => {
-        try {
-          if (readFileSync(lockPath, 'utf8') === ownerRecord) {
-            const now = new Date();
-            utimesSync(lockPath, now, now);
-          }
-        } catch {
-          // Ignore best-effort heartbeat errors.
-        }
-      };
-      const release = () => {
-        try {
-          if (readFileSync(lockPath, 'utf8') === ownerRecord) {
-            rmSync(lockPath, { force: true });
-          }
-        } catch {
-          // Lock already removed or replaced.
-        }
-      };
-      return { release, touch, lockPath };
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      try {
-        const existingContent = readFileSync(lockPath, 'utf8').trim();
-        const existingPid = Number(existingContent.split(':')[0]);
-        if (isAlive(existingPid)) {
-          return null;
-        }
-        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
-        if (ageMs >= staleMs && readFileSync(lockPath, 'utf8').trim() === existingContent) {
-          rmSync(lockPath, { force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      return null;
-    }
+
+  try {
+    return createLockHandle(lockPath, ownerRecord);
+  } catch (err) {
+    if (err?.code !== 'EEXIST') throw err;
   }
-  return null;
+
+  // Serialize dead-PID stale reclamation behind an exclusive `.gc` mutex.
+  let gcFd = null;
+  try {
+    gcFd = openSync(gcLockPath, 'wx');
+    writeFileSync(gcFd, `${pid}:${randomUUID()}`, 'utf8');
+    closeSync(gcFd);
+    gcFd = null;
+  } catch (err) {
+    if (gcFd !== null) {
+      try { closeSync(gcFd); } catch { /* ignore */ }
+    }
+    if (err?.code === 'EEXIST') return null;
+    throw err;
+  }
+
+  try {
+    let existingContent = '';
+    try {
+      existingContent = readFileSync(lockPath, 'utf8').trim();
+    } catch (readErr) {
+      if (readErr?.code === 'ENOENT') {
+        return createLockHandle(lockPath, ownerRecord);
+      }
+      throw readErr;
+    }
+    const existingPid = Number(existingContent.split(':')[0]);
+    if (isAlive(existingPid)) return null;
+    const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+    if (ageMs < staleMs) return null;
+    rmSync(lockPath, { force: true });
+    return createLockHandle(lockPath, ownerRecord);
+  } catch (err) {
+    if (err?.code === 'EEXIST') return null;
+    throw err;
+  } finally {
+    rmSync(gcLockPath, { force: true });
+  }
 }
 
-/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed on malformed or truncated responses. */
+/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed on malformed, duplicate, or truncated responses. */
 export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
   const all = [];
+  const seenIds = new Set();
+  let sawDuplicate = false;
   for (let page = 1; page <= maxPages; page += 1) {
     const payload = await gh.request('GET', `/commits/${sha}/check-runs?per_page=100&page=${page}`);
     if (!payload || !Array.isArray(payload.check_runs)) {
       throw new Error('check-runs response missing check_runs array');
     }
     const batch = payload.check_runs;
-    all.push(...batch);
+    for (const run of batch) {
+      if (run?.id != null) {
+        if (seenIds.has(run.id)) {
+          sawDuplicate = true;
+          continue;
+        }
+        seenIds.add(run.id);
+      }
+      all.push(run);
+    }
     const total = Number(payload.total_count);
     const hasTotal = Number.isFinite(total);
     if (batch.length < 100) {
       if (hasTotal && all.length < total) {
-        throw new Error(`check-runs pagination incomplete: fetched ${all.length} of ${total}`);
+        throw new Error(`check-runs pagination incomplete: fetched ${all.length} unique of ${total}${sawDuplicate ? ' (duplicate rows shifted across pages)' : ''}`);
       }
       return all;
     }
@@ -355,6 +396,29 @@ export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
     }
   }
   return all;
+}
+
+/**
+ * Verify that a terminal `verify` commit status actually belongs to THIS PR and
+ * that the PR's base branch has not been retargeted since that review.
+ */
+async function terminalVerdictAppliesToPr(gh, prNumber, head, verifierBotId) {
+  const [reviews, events] = await Promise.all([
+    gh.paginate(`/pulls/${prNumber}/reviews`),
+    gh.paginate(`/issues/${prNumber}/events`),
+  ]);
+  const matchingReviews = (Array.isArray(reviews) ? reviews : [])
+    .filter((r) => r?.commit_id === head && r?.user?.id === verifierBotId && (r?.state === 'APPROVED' || r?.state === 'CHANGES_REQUESTED'));
+  if (!matchingReviews.length) return false;
+  const latestReviewMs = Math.max(
+    ...matchingReviews.map((r) => Date.parse(r?.submitted_at || r?.created_at || '') || 0),
+  );
+  const retargetedAfterReview = (Array.isArray(events) ? events : []).some((e) => {
+    if (e?.event !== 'base_ref_changed') return false;
+    const eventMs = Date.parse(e?.created_at || '') || 0;
+    return eventMs > latestReviewMs;
+  });
+  return !retargetedAfterReview;
 }
 
 /** Run one verification sweep over all open PRs in a single repository. */
@@ -376,6 +440,9 @@ export async function sweepRepo({
   execImpl,
   verifyFn = verifyPullRequest,
 }) {
+  if (!dryRun && (!Number.isSafeInteger(verifierBotId) || verifierBotId <= 0)) {
+    throw new Error('verifierBotId is required in live mode (set --verifier-bot-id, CIRCUIT_VERIFIER_BOT_ID, or circuit.config.json identities.verifierBotId)');
+  }
   const gh = createGitHubClient({ token, repo, fetchImpl });
   const prs = await gh.paginate('/pulls?state=open');
   const results = [];
@@ -424,11 +491,11 @@ export async function sweepRepo({
       }
     } catch (err) {
       // Fail closed when verification history or CI state cannot be determined.
-      results.push({ repo, pr: pr.number, head, action: 'error', error: `eligibility lookup failed: ${err.message}` });
+      results.push({ repo, pr: pr.number, head, action: 'error', error: sanitizeErrorMessage(`eligibility lookup failed: ${err.message}`) });
       continue;
     }
 
-    const decision = classifyPrForWatch({
+    let decision = classifyPrForWatch({
       pr,
       statuses,
       checkRuns,
@@ -438,6 +505,30 @@ export async function sweepRepo({
       verifierSlug,
       pendingStaleMs,
     });
+    if (!decision.eligible && decision.reason === 'already-verified') {
+      try {
+        const applies = await terminalVerdictAppliesToPr(gh, pr.number, head, verifierBotId);
+        if (!applies) {
+          // Terminal status belonged to a different PR or a previous base branch — re-evaluate CI without the stale verify status.
+          const statusesWithoutTerminalVerify = statuses.filter(
+            (s) => !(String(s?.context ?? '') === 'verify' && s?.creator?.id === verifierBotId),
+          );
+          decision = classifyPrForWatch({
+            pr,
+            statuses: statusesWithoutTerminalVerify,
+            checkRuns,
+            requireCi,
+            requiredChecks,
+            verifierBotId,
+            verifierSlug,
+            pendingStaleMs,
+          });
+        }
+      } catch (err) {
+        results.push({ repo, pr: pr.number, head, action: 'error', error: sanitizeErrorMessage(`verdict provenance lookup failed: ${err.message}`) });
+        continue;
+      }
+    }
     if (!decision.eligible) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: decision.reason });
       continue;
@@ -452,7 +543,7 @@ export async function sweepRepo({
       // Atomic local mutual exclusion prevents overlapping sweeps from double-claiming the same SHA.
       lock = acquireHeadLock(lockDir, repo, head, pendingStaleMs);
     } catch (err) {
-      results.push({ repo, pr: pr.number, head, action: 'error', error: `lock acquisition failed: ${err.message}` });
+      results.push({ repo, pr: pr.number, head, action: 'error', error: sanitizeErrorMessage(`lock acquisition failed: ${err.message}`) });
       continue;
     }
     if (!lock) {
@@ -479,7 +570,7 @@ export async function sweepRepo({
         results.push({ repo, pr: pr.number, head: currentHead, action: 'skipped', reason: 'head-changed' });
         continue;
       }
-      const recheck = classifyPrForWatch({
+      let recheck = classifyPrForWatch({
         pr: currentPr || pr,
         statuses: latestStatuses,
         checkRuns: latestCheckRuns,
@@ -489,6 +580,24 @@ export async function sweepRepo({
         verifierSlug,
         pendingStaleMs,
       });
+      if (!recheck.eligible && recheck.reason === 'already-verified') {
+        const applies = await terminalVerdictAppliesToPr(gh, pr.number, head, verifierBotId);
+        if (!applies) {
+          const filtered = latestStatuses.filter(
+            (s) => !(String(s?.context ?? '') === 'verify' && s?.creator?.id === verifierBotId),
+          );
+          recheck = classifyPrForWatch({
+            pr: currentPr || pr,
+            statuses: filtered,
+            checkRuns: latestCheckRuns,
+            requireCi,
+            requiredChecks,
+            verifierBotId,
+            verifierSlug,
+            pendingStaleMs,
+          });
+        }
+      }
       if (!recheck.eligible) {
         results.push({ repo, pr: pr.number, head, action: 'skipped', reason: recheck.reason });
         continue;
@@ -562,7 +671,7 @@ export async function sweepRepo({
           }).catch(() => {});
         }
       }
-      results.push({ repo, pr: pr.number, head, action: 'error', error: err.message });
+      results.push({ repo, pr: pr.number, head, action: 'error', error: sanitizeErrorMessage(err.message) });
     } finally {
       if (leaseTimer) clearInterval(leaseTimer);
       lock.release();
@@ -631,6 +740,10 @@ export async function runWatchVerifier(
     throw new Error('Specify at least one repo via --repos owner/repo, CIRCUIT_REPOS, or circuit.config.json');
   }
 
+  if (!opts.once && env.CIRCUIT_VERIFIER_TOKEN) {
+    throw new Error('CIRCUIT_VERIFIER_TOKEN cannot be used in continuous daemon mode; configure GitHub App credentials so a fresh token is minted per sweep, or pass --once');
+  }
+
   const runOneSweep = async () => {
     const all = [];
     for (const repo of repos) {
@@ -645,8 +758,8 @@ export async function runWatchVerifier(
         ? opts.requiredChecks
         : (cfgMatchesRepo ? (cfg.queue?.requiredChecks ?? []) : []);
       try {
-        // Resolve a scoped token per repository so multi-repo sweeps across distinct installations work.
-        const resolved = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', repo, env, fetchImpl });
+        // Mint a fresh scoped token per repository via resolveRoleToken (static CIRCUIT_VERIFIER_TOKEN is only permitted with --once).
+        const resolved = (opts.once && env.CIRCUIT_VERIFIER_TOKEN) || await resolveToken({ role: 'verifier', repo, env, fetchImpl });
         const token = typeof resolved === 'string' ? resolved : resolved?.token;
         if (!token) throw new Error('Failed to resolve verifier GitHub token');
         const repoResults = await sweepRepo({
@@ -667,7 +780,7 @@ export async function runWatchVerifier(
         });
         all.push(...repoResults);
       } catch (err) {
-        all.push({ repo, pr: null, head: '', action: 'error', error: err.message });
+        all.push({ repo, pr: null, head: '', action: 'error', error: sanitizeErrorMessage(err.message) });
       }
     }
     output(opts.json ? JSON.stringify({ at: new Date().toISOString(), results: all }, null, 2) : formatSweepSummary(all, { dryRun: opts.dryRun }));

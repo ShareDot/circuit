@@ -165,6 +165,17 @@ test('classifyPrForWatch enforces verifierBotId trust (B4), app-scoped verifier 
     { eligible: false, reason: 'ci-failed' },
   );
 
+  // B5: a separate CI publisher's verify:failure or verify:pending blocks even when `verify` is not in requiredChecks
+  assert.deepEqual(
+    classifyPrForWatch({
+      pr,
+      statuses: [{ context: 'verify', state: 'failure', creator: { id: 777 } }],
+      checkRuns: greenCi,
+      verifierBotId: TRUSTED_BOT_ID,
+    }),
+    { eligible: false, reason: 'ci-failed' },
+  );
+
   // B6: --required-check verify can be satisfied by a separate CI publisher's verify:success status
   assert.deepEqual(
     classifyPrForWatch({
@@ -195,19 +206,34 @@ test('classifyPrForWatch enforces verifierBotId trust (B4), app-scoped verifier 
   );
 });
 
-test('listAllCheckRuns fails closed on malformed payloads (B11), maxPages truncation, and incomplete short pages', async () => {
+test('listAllCheckRuns fails closed on malformed payloads (B11), duplicate shifted rows (B4), maxPages truncation, and incomplete short pages', async () => {
   await assert.rejects(
     () => listAllCheckRuns({ request: async () => ({}) }, 'a'.repeat(40)),
     /missing check_runs array/,
   );
-  const fullPage = Array.from({ length: 100 }, (_, i) => ({ name: `c-${i}`, status: 'completed', conclusion: 'success' }));
+  // B4: duplicate row shifted across pages leaves unique count < total_count -> fail closed
+  const page1 = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `c-${i}`, status: 'completed', conclusion: 'success' }));
+  const page2WithDup = [{ id: 100, name: 'c-99', status: 'completed', conclusion: 'success' }];
+  let p = 0;
+  await assert.rejects(
+    () => listAllCheckRuns({
+      request: async () => {
+        p += 1;
+        return p === 1
+          ? { total_count: 101, check_runs: page1 }
+          : { total_count: 101, check_runs: page2WithDup };
+      },
+    }, 'a'.repeat(40)),
+    /duplicate rows shifted across pages/,
+  );
+  const fullPage = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `c-${i}`, status: 'completed', conclusion: 'success' }));
   await assert.rejects(
     () => listAllCheckRuns({ request: async () => ({ total_count: 350, check_runs: fullPage }) }, 'a'.repeat(40), { maxPages: 2 }),
     /check-runs pagination truncated after 2 pages/,
   );
   await assert.rejects(
-    () => listAllCheckRuns({ request: async () => ({ total_count: 5, check_runs: [{ name: 'c-1', status: 'completed', conclusion: 'success' }] }) }, 'a'.repeat(40)),
-    /check-runs pagination incomplete: fetched 1 of 5/,
+    () => listAllCheckRuns({ request: async () => ({ total_count: 5, check_runs: [{ id: 1, name: 'c-1', status: 'completed', conclusion: 'success' }] }) }, 'a'.repeat(40)),
+    /check-runs pagination incomplete: fetched 1 unique of 5/,
   );
 });
 
@@ -346,10 +372,54 @@ test('sweepRepo handles lookup errors, pagination, races, duplicate heads across
     assert.match(results.find((r) => r.pr === 9).error, /ambiguous head SHA/);
     assert.equal(results.find((r) => r.pr === 10).action, 'error');
 
-    // B10: verify:error status for PR #4 does NOT leak raw err.message / secret
+    // B6 + B10: verify:error status AND local/JSON error output for PR #4 must NOT leak API secrets
     const pr4ErrorStatus = postedStatuses.find((s) => s.url.endsWith(`/statuses/${'4'.repeat(40)}`) && s.body.state === 'error');
     assert.ok(pr4ErrorStatus);
     assert.equal(pr4ErrorStatus.body.description.includes('SUPERSECRET'), false);
+    assert.equal(results.find((r) => r.pr === 4).error.includes('SUPERSECRET'), false);
+    assert.match(results.find((r) => r.pr === 4).error, /\[REDACTED\]/);
+
+    // B1: live sweepRepo without verifierBotId fails closed
+    await assert.rejects(
+      () => sweepRepo({ repo: 'acme/app', token: 'ghs_test', verifierBotId: null, fetchImpl, verifyFn }),
+      /verifierBotId is required in live mode/,
+    );
+
+    // B2: PR retargeted after a terminal verify:success is re-verified rather than skipped as already-verified
+    let retargetVerified = false;
+    const retargetFetch = async (url, init = {}) => {
+      if (init.method === 'POST' && url.includes('/statuses/')) return { ok: true, status: 201, json: async () => ({}) };
+      if (url.includes('/pulls?state=open')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ number: 20, draft: false, base: { ref: 'release/1.0' }, head: { sha: 'f'.repeat(40) } }] };
+      }
+      if (url.includes('/statuses')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ context: 'verify', state: 'success', creator: TRUSTED_CREATOR }] };
+      }
+      if (url.includes('/check-runs')) {
+        return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ id: 1, name: 'test', status: 'completed', conclusion: 'success' }] }) };
+      }
+      if (url.endsWith('/pulls/20')) return { ok: true, status: 200, json: async () => ({ number: 20, state: 'open', draft: false, base: { ref: 'release/1.0' }, head: { sha: 'f'.repeat(40) } }) };
+      if (url.includes('/pulls/20/reviews')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ commit_id: 'f'.repeat(40), user: TRUSTED_CREATOR, state: 'APPROVED', submitted_at: '2026-12-20T00:00:00Z' }] };
+      }
+      if (url.includes('/issues/20/events')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ event: 'base_ref_changed', created_at: '2026-12-20T01:00:00Z' }] };
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const retargetRes = await sweepRepo({
+      repo: 'acme/app',
+      token: 'ghs_test',
+      verifierBotId: TRUSTED_BOT_ID,
+      lockDir,
+      fetchImpl: retargetFetch,
+      verifyFn: async ({ prNumber, expectedHead }) => {
+        retargetVerified = true;
+        return { prNumber, headSha: expectedHead, round: 2, result: { verdict: 'PASS' }, provider: 'codex-cli', model: 'gpt-6.2-sol' };
+      },
+    });
+    assert.equal(retargetVerified, true);
+    assert.equal(retargetRes[0].action, 'verified');
 
     // B9: PR #11 threw after verify:success was published -> must NOT post verify:error
     const pr11ErrorStatus = postedStatuses.find((s) => s.url.endsWith(`/statuses/${'b'.repeat(40)}`) && s.body.state === 'error');
@@ -396,6 +466,16 @@ test('runWatchVerifier resolves tokens per repo (B7), matches config case-insens
   const { join } = await import('node:path');
   const tmp = mkdtempSync(join(tmpdir(), 'circuit-watch-run-'));
   try {
+    // B7: static CIRCUIT_VERIFIER_TOKEN is rejected in continuous daemon mode (must mint fresh tokens per sweep)
+    await assert.rejects(
+      () => runWatchVerifier(['--repos', 'acme/app'], {
+        cwd: tmp,
+        env: { CIRCUIT_VERIFIER_TOKEN: 'ghs_static_expiring_token' },
+        resolveToken: async () => ({ token: 'unused' }),
+      }),
+      /CIRCUIT_VERIFIER_TOKEN cannot be used in continuous daemon mode/,
+    );
+
     // B4: invalid CIRCUIT_VERIFIER_BOT_ID fails closed
     await assert.rejects(
       () => runWatchVerifier(['--repos', 'acme/app', '--once'], {
