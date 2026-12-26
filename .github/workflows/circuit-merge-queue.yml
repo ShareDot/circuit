@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   queue:
-    uses: ShareDot/circuit/.github/workflows/merge-queue.yml@main
+    uses: ./.github/workflows/merge-queue.yml
     with:
       environment: circuit-queue
     secrets: inherit
