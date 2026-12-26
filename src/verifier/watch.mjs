@@ -11,15 +11,19 @@
  * (`src/verifier/review-api.mjs`) automatically using local CLI subscriptions
  * (`codex-cli`, `claude-cli`, `antigravity-cli`) or API keys (`anthropic`,
  * `openai`) — no GitHub Actions self-hosted runner needed.
+ *
+ * Designed as a single-host local daemon (uses atomic local lockfiles plus
+ * GitHub `verify:pending` commit statuses; multi-host distributed consensus is
+ * out of scope).
  */
 
-import { createHash } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { loadConfig } from '../config.mjs';
+import { findConfigFile, loadConfig } from '../config.mjs';
 import { resolveRoleToken } from '../auth/token-provider.mjs';
 import { createGitHubClient, verifyPullRequest } from './review-api.mjs';
 
@@ -38,6 +42,7 @@ Options:
   --model <name>          Optional reviewer model override
   --effort <level>        Optional reasoning effort override (e.g. low, medium, high)
   --required-check <name> Required CI check/status name (repeatable; defaults to circuit.config.json queue.requiredChecks)
+  --verifier-bot-id <id>  Optional GitHub user/bot ID trusted for 'verify' commit statuses
   --interval <seconds>    Poll interval in seconds (default: 60, range: 15..86400)
   --once                  Run a single sweep and exit (ideal for cron, launchd, or testing)
   --no-require-ci         Verify PRs even while CI checks are pending or failing
@@ -52,6 +57,7 @@ export function parseArgs(argv) {
     model: '',
     effort: '',
     requiredChecks: [],
+    verifierBotId: null,
     intervalSeconds: 60,
     once: false,
     requireCi: true,
@@ -75,6 +81,12 @@ export function parseArgs(argv) {
     else if (flag === '--required-check') {
       const name = next().trim();
       if (name) opts.requiredChecks.push(name);
+    } else if (flag === '--verifier-bot-id') {
+      const id = Number(next());
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error('--verifier-bot-id must be a positive integer');
+      }
+      opts.verifierBotId = id;
     } else if (flag === '--interval') {
       const n = Number(next());
       if (!Number.isFinite(n) || n < 15 || n > MAX_INTERVAL_SECONDS) {
@@ -112,6 +124,19 @@ function latestStatusEntriesByContext(statuses) {
   return latest;
 }
 
+/** Return the newest `verify` commit status entry, restricted to `verifierBotId` when configured. */
+function latestTrustedVerifyStatus(statuses, verifierBotId = null) {
+  for (const s of Array.isArray(statuses) ? statuses : []) {
+    if (String(s?.context ?? '') !== 'verify') continue;
+    if (verifierBotId != null && s?.creator?.id !== verifierBotId) continue;
+    return {
+      state: String(s?.state ?? '').toLowerCase(),
+      updatedAt: s?.updated_at || s?.created_at || null,
+    };
+  }
+  return null;
+}
+
 /** Decide whether an open PR head is eligible for automatic verification. */
 export function classifyPrForWatch({
   pr,
@@ -119,12 +144,13 @@ export function classifyPrForWatch({
   checkRuns = [],
   requireCi = true,
   requiredChecks = [],
+  verifierBotId = null,
   nowMs = Date.now(),
   pendingStaleMs = DEFAULT_PENDING_STALE_MS,
 }) {
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
   const statusByCtx = latestStatusEntriesByContext(statuses);
-  const verifyEntry = statusByCtx.get('verify');
+  const verifyEntry = latestTrustedVerifyStatus(statuses, verifierBotId);
   const verifyState = verifyEntry?.state;
   if (verifyState === 'pending') {
     const updatedMs = verifyEntry?.updatedAt ? Date.parse(verifyEntry.updatedAt) : NaN;
@@ -177,16 +203,36 @@ export function classifyPrForWatch({
   return { eligible: true, reason: 'eligible' };
 }
 
-/** Acquire an exclusive local lockfile for `(repo, sha)` to prevent overlapping sweeps from duplicating work. */
-function acquireHeadLock(lockDir, repo, sha, staleMs = DEFAULT_PENDING_STALE_MS) {
+/**
+ * Acquire an exclusive local lockfile for `(repo, sha)` to prevent overlapping
+ * sweeps on this host from duplicating work. Each owner writes a unique token
+ * and only unlinks the lockfile if it still holds that token on release.
+ */
+export function acquireHeadLock(lockDir, repo, sha, staleMs = DEFAULT_PENDING_STALE_MS) {
   mkdirSync(lockDir, { recursive: true });
   const key = createHash('sha256').update(`${repo}:${sha}`).digest('hex').slice(0, 24);
   const lockPath = join(lockDir, `${key}.lock`);
+  const ownerToken = randomUUID();
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, ownerToken, 'utf8');
+      } catch (writeErr) {
+        closeSync(fd);
+        rmSync(lockPath, { force: true });
+        throw writeErr;
+      }
       closeSync(fd);
-      return () => { rmSync(lockPath, { force: true }); };
+      return () => {
+        try {
+          if (readFileSync(lockPath, 'utf8') === ownerToken) {
+            rmSync(lockPath, { force: true });
+          }
+        } catch {
+          // Lock already removed or replaced.
+        }
+      };
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       try {
@@ -274,7 +320,15 @@ export async function sweepRepo({
       continue;
     }
 
-    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi, requiredChecks, pendingStaleMs });
+    const decision = classifyPrForWatch({
+      pr,
+      statuses,
+      checkRuns,
+      requireCi,
+      requiredChecks,
+      verifierBotId,
+      pendingStaleMs,
+    });
     if (!decision.eligible) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: decision.reason });
       continue;
@@ -314,6 +368,7 @@ export async function sweepRepo({
         checkRuns: latestCheckRuns,
         requireCi,
         requiredChecks,
+        verifierBotId,
         pendingStaleMs,
       });
       if (!recheck.eligible) {
@@ -410,8 +465,19 @@ export async function runWatchVerifier(
     return { exitCode: 0, help: true };
   }
 
-  let cfg = null;
-  try { cfg = loadConfig({ cwd, env }); } catch { /* optional when --repos is supplied */ }
+  // Load circuit.config.json when present (or explicitly configured) and let
+  // malformed/unreadable config files fail visibly rather than silently dropping
+  // queue.requiredChecks or verifierBotId.
+  const explicitConfigPath = env.CIRCUIT_CONFIG ? resolve(env.CIRCUIT_CONFIG) : null;
+  const discoveredConfigPath = explicitConfigPath || findConfigFile(cwd);
+  const cfg = discoveredConfigPath
+    ? loadConfig({ cwd, configPath: discoveredConfigPath, env })
+    : null;
+
+  const envVerifierBotIdRaw = env.CIRCUIT_VERIFIER_BOT_ID ? Number(env.CIRCUIT_VERIFIER_BOT_ID) : null;
+  const envVerifierBotId = Number.isSafeInteger(envVerifierBotIdRaw) && envVerifierBotIdRaw > 0
+    ? envVerifierBotIdRaw
+    : null;
 
   const envRepos = String(env.CIRCUIT_REPOS || '').split(',').map((s) => s.trim()).filter(Boolean);
   const repos = opts.repos.length
@@ -427,7 +493,9 @@ export async function runWatchVerifier(
     if (!token) throw new Error('Failed to resolve verifier GitHub token');
     const all = [];
     for (const repo of repos) {
-      const verifierBotId = cfg?.repo === repo ? cfg.identities.verifierBotId : null;
+      const verifierBotId = opts.verifierBotId
+        ?? envVerifierBotId
+        ?? (cfg?.repo === repo ? cfg.identities.verifierBotId : null);
       const requiredChecks = opts.requiredChecks.length
         ? opts.requiredChecks
         : (cfg?.repo === repo ? (cfg.queue?.requiredChecks ?? []) : []);

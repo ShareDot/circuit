@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  acquireHeadLock,
   classifyPrForWatch,
   listAllCheckRuns,
   parseArgs,
@@ -412,3 +413,95 @@ test('watch-verifier recovers from verifier throw via verify:error, retries stal
     rmSync(lockDir, { recursive: true, force: true });
   }
 });
+
+test('classifyPrForWatch enforces verifierBotId trust for verify statuses and parseArgs validates --verifier-bot-id', () => {
+  const pr = { number: 1, draft: false, head: { sha: 'd'.repeat(40) } };
+  const greenCi = [{ name: 'test', status: 'completed', conclusion: 'success' }];
+
+  // Spoofed verify:success from an untrusted creator must not suppress verification.
+  assert.deepEqual(
+    classifyPrForWatch({
+      pr,
+      statuses: [{ context: 'verify', state: 'success', creator: { id: 999 } }],
+      checkRuns: greenCi,
+      verifierBotId: 42,
+    }),
+    { eligible: true, reason: 'eligible' },
+  );
+
+  // Trusted verify:success from verifierBotId suppresses verification even if an untrusted status was posted after it.
+  assert.deepEqual(
+    classifyPrForWatch({
+      pr,
+      statuses: [
+        { context: 'verify', state: 'error', creator: { id: 999 } },
+        { context: 'verify', state: 'success', creator: { id: 42 } },
+      ],
+      checkRuns: greenCi,
+      verifierBotId: 42,
+    }),
+    { eligible: false, reason: 'already-verified', state: 'success' },
+  );
+
+  const parsed = parseArgs(['--repos', 'acme/app', '--verifier-bot-id', '42', '--once']);
+  assert.equal(parsed.verifierBotId, 42);
+  assert.throws(() => parseArgs(['--verifier-bot-id', '0']), /positive integer/);
+  assert.throws(() => parseArgs(['--verifier-bot-id', 'abc']), /positive integer/);
+});
+
+test('acquireHeadLock verifies owner token before unlinking so expired owners cannot delete replacement locks', async () => {
+  const { mkdtempSync, rmSync, utimesSync, readdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const lockDir = mkdtempSync(join(tmpdir(), 'circuit-watch-lock-owner-'));
+  try {
+    const sha = 'e'.repeat(40);
+    const releaseFirst = acquireHeadLock(lockDir, 'acme/app', sha, 1000);
+    assert.equal(typeof releaseFirst, 'function');
+
+    // Backdate the first lockfile so a second owner evicts and replaces it.
+    const [lockName] = readdirSync(lockDir);
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(join(lockDir, lockName), oldTime, oldTime);
+
+    const releaseSecond = acquireHeadLock(lockDir, 'acme/app', sha, 1000);
+    assert.equal(typeof releaseSecond, 'function');
+
+    // First owner finishing late must NOT delete the second owner's lockfile.
+    releaseFirst();
+    const thirdAttempt = acquireHeadLock(lockDir, 'acme/app', sha, 1000);
+    assert.equal(thirdAttempt, null);
+
+    // Second owner releasing frees the lock cleanly.
+    releaseSecond();
+    const fourthAttempt = acquireHeadLock(lockDir, 'acme/app', sha, 1000);
+    assert.equal(typeof fourthAttempt, 'function');
+    fourthAttempt();
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
+
+test('runWatchVerifier fails visibly on malformed circuit.config.json even when --repos is supplied', async () => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const badDir = mkdtempSync(join(tmpdir(), 'circuit-watch-bad-cfg-'));
+  try {
+    writeFileSync(join(badDir, 'circuit.config.json'), '{ malformed json', 'utf8');
+    await assert.rejects(
+      () => runWatchVerifier(
+        ['--repos', 'acme/app', '--once'],
+        {
+          cwd: badDir,
+          env: {},
+          resolveToken: async () => ({ token: 'ghs_unused' }),
+        },
+      ),
+      SyntaxError,
+    );
+  } finally {
+    rmSync(badDir, { recursive: true, force: true });
+  }
+});
+
