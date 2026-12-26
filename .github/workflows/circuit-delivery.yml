@@ -12,5 +12,4 @@ permissions:
 
 jobs:
   delivery:
-    uses: ShareDot/circuit/.github/workflows/delivery-record.yml@main
-    secrets: inherit
+    uses: ./.github/workflows/delivery-record.yml

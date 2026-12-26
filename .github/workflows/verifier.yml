@@ -36,13 +36,23 @@ on:
         required: false
         default: '["ubuntu-latest"]'
         type: string
+      allow_forks:
+        description: Allow verifying fork PRs (only enable on explicit maintainer dispatch)
+        required: false
+        default: false
+        type: boolean
+      max_rounds:
+        description: Optional Verifier round cap override (defaults to 5)
+        required: false
+        default: ''
+        type: string
     secrets:
       CIRCUIT_VERIFIER_APP_ID:
-        required: true
+        required: false
       CIRCUIT_VERIFIER_INSTALLATION_ID:
-        required: true
+        required: false
       CIRCUIT_VERIFIER_APP_KEY_PEM:
-        required: true
+        required: false
       ANTHROPIC_API_KEY:
         required: false
       OPENAI_API_KEY:
@@ -88,4 +98,6 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           CIRCUIT_VERIFIER_PROVIDER: ${{ inputs.provider }}
           CIRCUIT_VERIFIER_MODEL: ${{ inputs.model }}
+          CIRCUIT_VERIFIER_ALLOW_FORKS: ${{ inputs.allow_forks && '1' || '' }}
+          CIRCUIT_VERIFIER_MAX_ROUNDS: ${{ inputs.max_rounds }}
         run: node .circuit-runtime/src/verifier/review-api.mjs "${{ inputs.pr_number }}"

@@ -22,11 +22,11 @@ on:
         type: string
     secrets:
       CIRCUIT_BUILDERS_APP_ID:
-        required: true
+        required: false
       CIRCUIT_BUILDERS_INSTALLATION_ID:
-        required: true
+        required: false
       CIRCUIT_BUILDERS_APP_KEY_PEM:
-        required: true
+        required: false
       CIRCUIT_RUNTIME_TOKEN:
         required: false
 

@@ -19,6 +19,7 @@ import { resolveRoleToken } from '../auth/token-provider.mjs';
 import { verdictsIn } from '../lib/verify-pr-history.mjs';
 
 export const DEFAULT_MAX_DIFF_CHARS = 60_000;
+export const DEFAULT_MAX_ROUNDS = 5;
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-20250514';
 export const DEFAULT_OPENAI_MODEL = 'gpt-4.1';
 export const DEFAULT_CODEX_CLI_MODEL = 'gpt-6.2-sol';
@@ -197,7 +198,10 @@ export async function callAnthropic({ apiKey, model = DEFAULT_ANTHROPIC_MODEL, p
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    throw new Error(`Anthropic API error: HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
+    const hint = res.status === 401 || res.status === 402 || res.status === 429
+      ? ' (check ANTHROPIC_API_KEY and account credits/quota; Verifier failed closed)'
+      : '';
+    throw new Error(`Anthropic API error: HTTP ${res.status}${hint}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
   }
   const data = await res.json();
   const text = (data?.content ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
@@ -224,7 +228,10 @@ export async function callOpenAI({ apiKey, model = DEFAULT_OPENAI_MODEL, prompt,
   });
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
-    throw new Error(`OpenAI API error: HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
+    const hint = res.status === 401 || res.status === 402 || res.status === 429
+      ? ' (check OPENAI_API_KEY and account credits/quota; Verifier failed closed)'
+      : '';
+    throw new Error(`OpenAI API error: HTTP ${res.status}${hint}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
   }
   const data = await res.json();
   const text = data?.choices?.[0]?.message?.content ?? '';
@@ -475,20 +482,55 @@ export function formatVerdictBody({ prNumber, headSha, round, result, provider, 
   return `${lines.join('\n')}\n`;
 }
 
+/** Return true if a PR originates from a fork (or a deleted fork repository). */
+export function isForkPullRequest(pr, repo = '') {
+  if (!pr || !pr.head || !Object.hasOwn(pr.head, 'repo')) return false;
+  if (pr.head.repo === null) return true;
+  const headRepo = String(pr.head.repo?.full_name ?? '').trim().toLowerCase();
+  const baseRepo = String(pr.base?.repo?.full_name || repo || '').trim().toLowerCase();
+  if (!headRepo || !baseRepo) return false;
+  return headRepo !== baseRepo;
+}
+
+/** Resolve and validate the maximum Verifier review rounds (defaults to DEFAULT_MAX_ROUNDS). */
+export function resolveMaxRounds(maxRounds = null, env = process.env) {
+  const raw = maxRounds ?? env?.CIRCUIT_VERIFIER_MAX_ROUNDS;
+  if (raw == null || String(raw).trim() === '') return DEFAULT_MAX_ROUNDS;
+  const parsed = Number(String(raw).trim());
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    throw new Error(`Invalid CIRCUIT_VERIFIER_MAX_ROUNDS: ${raw} (must be a positive integer)`);
+  }
+  return parsed;
+}
+
 /** End-to-end isolated PR verification flow. */
 export async function verifyPullRequest({
   repo,
   prNumber,
   token,
   verifierBotId = null,
+  allowForks = null,
+  maxRounds = null,
   env = process.env,
   fetchImpl = fetch,
   dryRun = false,
 }) {
+  const effectiveMaxRounds = resolveMaxRounds(maxRounds, env);
+  const effectiveAllowForks = allowForks !== null
+    ? Boolean(allowForks)
+    : /^(1|true|yes)$/i.test(String(env.CIRCUIT_VERIFIER_ALLOW_FORKS ?? '').trim());
+
   const gh = createGitHubClient({ token, repo, fetchImpl });
   const pr = await gh.request('GET', `/pulls/${prNumber}`);
   const headSha = pr.head?.sha;
   if (!headSha) throw new Error(`PR #${prNumber} is missing head.sha`);
+
+  // Skip fork PRs by default so unauthenticated fork PRs on public repos cannot
+  // spend LLM keys or prompt-inject a `verify:success` verdict.
+  if (isForkPullRequest(pr, repo) && !effectiveAllowForks) {
+    const body = `VERIFY #${prNumber} ${headSha.slice(0, 7)}: SKIPPED (fork PR; requires maintainer dispatch or CIRCUIT_VERIFIER_ALLOW_FORKS=1)\n`;
+    return { prNumber, headSha, round: 0, skipped: true, reason: 'fork-pr', result: null, body, provider: null, model: null };
+  }
 
   const [files, checkRunsRes, comments, reviews] = await Promise.all([
     gh.paginate(`/pulls/${prNumber}/files`),
@@ -507,16 +549,35 @@ export async function verifyPullRequest({
   }
   const round = seenVerdicts.size + 1;
 
-  const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
-  const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
-  const result = parseVerdictJson(modelOut.text);
+  let result;
+  let provider;
+  let model;
+  if (round > effectiveMaxRounds) {
+    provider = 'circuit-verifier';
+    model = 'round-cap';
+    result = {
+      verdict: 'FAIL',
+      summary: `Verifier round cap reached (${seenVerdicts.size}/${effectiveMaxRounds}); human decision required before further automated review.`,
+      blockers: [
+        `PR #${prNumber} reached the Verifier round cap (${effectiveMaxRounds} rounds). Escalate to a human reviewer or explicitly raise CIRCUIT_VERIFIER_MAX_ROUNDS.`,
+      ],
+      notes: [],
+    };
+  } else {
+    const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
+    const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
+    result = parseVerdictJson(modelOut.text);
+    provider = modelOut.provider;
+    model = modelOut.model;
+  }
+
   const body = formatVerdictBody({
     prNumber,
     headSha,
     round,
     result,
-    provider: modelOut.provider,
-    model: modelOut.model,
+    provider,
+    model,
   });
 
   if (!dryRun) {
@@ -547,7 +608,7 @@ export async function verifyPullRequest({
     }).catch(() => null);
   }
 
-  return { prNumber, headSha, round, result, body, provider: modelOut.provider, model: modelOut.model };
+  return { prNumber, headSha, round, skipped: false, result, body, provider, model };
 }
 
 async function main() {
@@ -573,6 +634,7 @@ async function main() {
     dryRun,
   });
   console.log(outcome.body);
+  if (outcome.skipped) return;
   if (outcome.result.verdict !== 'PASS') process.exitCode = 1;
 }
 

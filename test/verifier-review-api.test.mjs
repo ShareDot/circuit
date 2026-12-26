@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_MAX_ROUNDS,
   SYSTEM_PROMPT,
   buildReviewPrompt,
   formatVerdictBody,
   invokeReviewerModel,
+  isForkPullRequest,
   isolatedCliEnv,
   parseVerdictJson,
+  resolveMaxRounds,
   verifyPullRequest,
 } from '../src/verifier/review-api.mjs';
 
@@ -228,4 +231,130 @@ test('verifyPullRequest posts verify status, PR review, and verifier check run e
   const formatted = formatVerdictBody({ prNumber: 42, headSha: HEAD_SHA, round: 2, result: { verdict: 'FAIL', summary: 'Bad', blockers: ['B1'], notes: ['N1'] }, provider: 'openai', model: 'gpt-4.1' });
   assert.match(formatted, /### Blockers/);
   assert.match(formatted, /### Notes/);
+});
+
+test('isForkPullRequest and verifyPullRequest skip fork PRs by default with zero LLM calls and allow explicit opt-in', async () => {
+  assert.equal(isForkPullRequest({ head: { repo: { full_name: 'Acme/App' } }, base: { repo: { full_name: 'acme/app' } } }), false);
+  assert.equal(isForkPullRequest({ head: { repo: { full_name: 'stranger/app' } }, base: { repo: { full_name: 'acme/app' } } }), true);
+  assert.equal(isForkPullRequest({ head: { repo: null }, base: { repo: { full_name: 'acme/app' } } }), true);
+
+  let llmCalled = false;
+  const writes = [];
+  const forkFetch = async (url, init = {}) => {
+    if (init.method === 'POST') writes.push(url);
+    if (url.includes('api.anthropic.com')) {
+      llmCalled = true;
+      return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: '{"verdict":"PASS","summary":"OK","blockers":[],"notes":[]}' }] }) };
+    }
+    if (url.endsWith('/pulls/99')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          number: 99,
+          title: 'fork PR',
+          body: '',
+          base: { ref: 'main', repo: { full_name: 'acme/app' } },
+          head: { ref: 'feat/fork', sha: HEAD_SHA, repo: { full_name: 'stranger/app' } },
+        }),
+      };
+    }
+    if (url.includes('/files')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    if (url.includes('/check-runs')) return { ok: true, status: 200, json: async () => ({ check_runs: [] }) };
+    if (url.includes('/comments') || url.includes('/reviews')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    return { ok: true, status: 201, json: async () => ({ id: 1 }) };
+  };
+
+  const skipped = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 99,
+    token: 'ghs_test',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl: forkFetch,
+  });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'fork-pr');
+  assert.equal(llmCalled, false);
+  assert.equal(writes.length, 0);
+
+  const allowed = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 99,
+    token: 'ghs_test',
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test', CIRCUIT_VERIFIER_ALLOW_FORKS: '1' },
+    fetchImpl: forkFetch,
+  });
+  assert.equal(allowed.skipped, false);
+  assert.equal(allowed.result.verdict, 'PASS');
+  assert.equal(llmCalled, true);
+});
+
+test('resolveMaxRounds and verifyPullRequest enforce round cap without invoking the LLM and surface 402/429 credit errors', async () => {
+  assert.equal(resolveMaxRounds(null, {}), DEFAULT_MAX_ROUNDS);
+  assert.equal(resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '3' }), 3);
+  assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '0' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
+  assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: 'abc' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
+
+  let llmCalled = false;
+  const posted = [];
+  const capFetch = async (url, init = {}) => {
+    if (init.method === 'POST') posted.push({ url, body: JSON.parse(init.body) });
+    if (url.includes('api.anthropic.com')) {
+      llmCalled = true;
+      throw new Error('must not invoke LLM once round cap is exceeded');
+    }
+    if (url.endsWith('/pulls/55')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          number: 55,
+          title: 'repeated fails',
+          body: '',
+          base: { ref: 'main', repo: { full_name: 'acme/app' } },
+          head: { ref: 'feat/loop', sha: HEAD_SHA, repo: { full_name: 'acme/app' } },
+        }),
+      };
+    }
+    if (url.includes('/files')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    if (url.includes('/check-runs')) return { ok: true, status: 200, json: async () => ({ check_runs: [] }) };
+    if (url.includes('/comments')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    if (url.includes('/reviews')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        json: async () => [
+          { user: { id: 42 }, body: 'VERIFY #55 1111111: FAIL' },
+          { user: { id: 42 }, body: 'VERIFY #55 2222222: FAIL' },
+        ],
+      };
+    }
+    return { ok: true, status: 201, json: async () => ({ id: 1 }) };
+  };
+
+  const out = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 55,
+    token: 'ghs_test',
+    verifierBotId: 42,
+    maxRounds: 2,
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl: capFetch,
+  });
+  assert.equal(llmCalled, false);
+  assert.equal(out.round, 3);
+  assert.equal(out.result.verdict, 'FAIL');
+  assert.match(out.result.summary, /round cap reached/i);
+  assert.equal(posted.find((p) => p.url.endsWith(`/statuses/${HEAD_SHA}`)).body.state, 'failure');
+  assert.equal(posted.find((p) => p.url.endsWith('/pulls/55/reviews')).body.event, 'REQUEST_CHANGES');
+
+  await assert.rejects(
+    () => invokeReviewerModel({
+      prompt: 'hi',
+      env: { CIRCUIT_VERIFIER_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-ant-empty' },
+      fetchImpl: async () => ({ ok: false, status: 429, text: async () => 'credit balance too low' }),
+    }),
+    /check ANTHROPIC_API_KEY and account credits\/quota; Verifier failed closed/,
+  );
 });
