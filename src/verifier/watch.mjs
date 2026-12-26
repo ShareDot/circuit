@@ -3,22 +3,32 @@
  * src/verifier/watch.mjs: lightweight local Verifier daemon (Option 2).
  *
  *   circuit watch-verifier --repos owner/repo[,owner/repo2] --provider codex-cli \
- *     [--interval 60] [--once] [--dry-run] [--no-require-ci] [--json]
+ *     [--verifier-bot-id <id>] [--interval 60] [--once] [--dry-run] [--no-require-ci] [--json]
  *
  * Polls open, non-draft PRs across one or more repositories, skips heads that
- * already carry a `verify` commit status or have pending/failing CI (both
- * Check Runs and Commit Statuses), and runs the isolated Verifier
+ * already carry a trusted `verify` commit status or have pending/failing CI
+ * (both Check Runs and Commit Statuses), and runs the isolated Verifier
  * (`src/verifier/review-api.mjs`) automatically using local CLI subscriptions
  * (`codex-cli`, `claude-cli`, `antigravity-cli`) or API keys (`anthropic`,
  * `openai`) — no GitHub Actions self-hosted runner needed.
  *
- * Designed as a single-host local daemon (uses atomic local lockfiles plus
- * GitHub `verify:pending` commit statuses; multi-host distributed consensus is
- * out of scope).
+ * Designed as a single-host local daemon (uses atomic local lockfiles with
+ * owning-PID liveness checks plus GitHub `verify:pending` commit statuses;
+ * multi-host distributed consensus is out of scope).
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
@@ -42,7 +52,8 @@ Options:
   --model <name>          Optional reviewer model override
   --effort <level>        Optional reasoning effort override (e.g. low, medium, high)
   --required-check <name> Required CI check/status name (repeatable; defaults to circuit.config.json queue.requiredChecks)
-  --verifier-bot-id <id>  Optional GitHub user/bot ID trusted for 'verify' commit statuses
+  --verifier-bot-id <id>  GitHub user/bot ID trusted for 'verify' commit statuses (or CIRCUIT_VERIFIER_BOT_ID / circuit.config.json)
+  --verifier-slug <slug>  GitHub App slug for the Verifier check run (defaults to circuit.config.json identities.verifierSlug)
   --interval <seconds>    Poll interval in seconds (default: 60, range: 15..86400)
   --once                  Run a single sweep and exit (ideal for cron, launchd, or testing)
   --no-require-ci         Verify PRs even while CI checks are pending or failing
@@ -58,6 +69,7 @@ export function parseArgs(argv) {
     effort: '',
     requiredChecks: [],
     verifierBotId: null,
+    verifierSlug: '',
     intervalSeconds: 60,
     once: false,
     requireCi: true,
@@ -68,12 +80,15 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const next = () => {
-      if (i + 1 >= argv.length) throw new Error(`${flag} requires a value`);
+      if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('-')) {
+        throw new Error(`${flag} requires a value`);
+      }
       return argv[(i += 1)];
     };
     if (flag === '--help' || flag === '-h') opts.help = true;
     else if (flag === '--repos' || flag === '--repo') {
       const list = next().split(',').map((s) => s.trim()).filter(Boolean);
+      if (!list.length) throw new Error(`${flag} requires at least one repository`);
       opts.repos.push(...list);
     } else if (flag === '--provider') opts.provider = next().toLowerCase();
     else if (flag === '--model') opts.model = next();
@@ -87,6 +102,8 @@ export function parseArgs(argv) {
         throw new Error('--verifier-bot-id must be a positive integer');
       }
       opts.verifierBotId = id;
+    } else if (flag === '--verifier-slug') {
+      opts.verifierSlug = next().trim();
     } else if (flag === '--interval') {
       const n = Number(next());
       if (!Number.isFinite(n) || n < 15 || n > MAX_INTERVAL_SECONDS) {
@@ -109,12 +126,48 @@ export function parseArgs(argv) {
   return opts;
 }
 
-/** Return a map of commit status context -> newest status entry (GitHub lists statuses newest-first). */
-function latestStatusEntriesByContext(statuses) {
+/** Deduplicate repository slugs case-insensitively while preserving the first spelling. */
+function dedupeReposCaseInsensitive(list) {
+  const seen = new Set();
+  const out = [];
+  for (const repo of list) {
+    const key = repo.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(repo);
+    }
+  }
+  return out;
+}
+
+/** Return the newest `verify` commit status created by the trusted `verifierBotId`. */
+export function latestTrustedVerifyStatus(statuses, verifierBotId = null) {
+  if (!Number.isSafeInteger(verifierBotId) || verifierBotId <= 0) return null;
+  for (const s of Array.isArray(statuses) ? statuses : []) {
+    if (String(s?.context ?? '') !== 'verify') continue;
+    if (s?.creator?.id !== verifierBotId) continue;
+    return {
+      state: String(s?.state ?? '').toLowerCase(),
+      updatedAt: s?.updated_at || s?.created_at || null,
+    };
+  }
+  return null;
+}
+
+/**
+ * Return a map of CI commit status context -> newest status entry (GitHub lists
+ * statuses newest-first). Excludes the trusted verifier's own `verify` status so
+ * a separate CI publisher's `verify` status can still satisfy `--required-check verify`.
+ */
+function latestCiStatusEntriesByContext(statuses, verifierBotId = null) {
   const latest = new Map();
   for (const s of Array.isArray(statuses) ? statuses : []) {
     const ctx = String(s?.context ?? '');
-    if (ctx && !latest.has(ctx)) {
+    if (!ctx) continue;
+    if (ctx === 'verify' && Number.isSafeInteger(verifierBotId) && verifierBotId > 0 && s?.creator?.id === verifierBotId) {
+      continue;
+    }
+    if (!latest.has(ctx)) {
       latest.set(ctx, {
         state: String(s?.state ?? '').toLowerCase(),
         updatedAt: s?.updated_at || s?.created_at || null,
@@ -122,19 +175,6 @@ function latestStatusEntriesByContext(statuses) {
     }
   }
   return latest;
-}
-
-/** Return the newest `verify` commit status entry, restricted to `verifierBotId` when configured. */
-function latestTrustedVerifyStatus(statuses, verifierBotId = null) {
-  for (const s of Array.isArray(statuses) ? statuses : []) {
-    if (String(s?.context ?? '') !== 'verify') continue;
-    if (verifierBotId != null && s?.creator?.id !== verifierBotId) continue;
-    return {
-      state: String(s?.state ?? '').toLowerCase(),
-      updatedAt: s?.updated_at || s?.created_at || null,
-    };
-  }
-  return null;
 }
 
 /** Decide whether an open PR head is eligible for automatic verification. */
@@ -145,11 +185,11 @@ export function classifyPrForWatch({
   requireCi = true,
   requiredChecks = [],
   verifierBotId = null,
+  verifierSlug = 'circuit-verifier',
   nowMs = Date.now(),
   pendingStaleMs = DEFAULT_PENDING_STALE_MS,
 }) {
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
-  const statusByCtx = latestStatusEntriesByContext(statuses);
   const verifyEntry = latestTrustedVerifyStatus(statuses, verifierBotId);
   const verifyState = verifyEntry?.state;
   if (verifyState === 'pending') {
@@ -166,15 +206,23 @@ export function classifyPrForWatch({
   if (requireCi) {
     const requiredList = Array.isArray(requiredChecks) ? requiredChecks.map((c) => String(c).trim()).filter(Boolean) : [];
     const requiredLower = new Set(requiredList.map((c) => c.toLowerCase()));
+    const slugLower = String(verifierSlug || '').trim().toLowerCase();
     const ciRuns = (Array.isArray(checkRuns) ? checkRuns : []).filter((r) => {
       const name = String(r?.name ?? '').toLowerCase();
       // Never ignore a check explicitly listed in requiredChecks.
       if (requiredLower.has(name)) return true;
-      return name !== 'verifier';
+      // Only ignore the Verifier's own check run (matched by app slug), never an unrelated CI job named `verifier`.
+      if (name === 'verifier' && slugLower && String(r?.app?.slug ?? '').toLowerCase() === slugLower) {
+        return false;
+      }
+      return true;
     });
-    const ciStatusStates = [...statusByCtx.entries()]
-      .filter(([ctx]) => ctx !== 'verify')
-      .map(([, entry]) => entry.state);
+    const ciStatusByCtx = latestCiStatusEntriesByContext(statuses, verifierBotId);
+    // Ignore untrusted `verify` statuses unless `verify` is explicitly requested as a required CI check.
+    const includeNonVerifierVerify = requiredLower.has('verify');
+    const ciStatusEntries = [...ciStatusByCtx.entries()]
+      .filter(([ctx]) => ctx !== 'verify' || includeNonVerifierVerify);
+    const ciStatusStates = ciStatusEntries.map(([, entry]) => entry.state);
 
     if (ciRuns.length === 0 && ciStatusStates.length === 0) {
       return { eligible: false, reason: 'ci-missing' };
@@ -191,7 +239,7 @@ export function classifyPrForWatch({
     if (requiredList.length > 0) {
       const observedNames = new Set([
         ...ciRuns.map((r) => String(r?.name ?? '')),
-        ...[...statusByCtx.keys()].filter((ctx) => ctx !== 'verify'),
+        ...ciStatusEntries.map(([ctx]) => ctx),
       ]);
       for (const req of requiredList) {
         if (!observedNames.has(req)) {
@@ -203,41 +251,74 @@ export function classifyPrForWatch({
   return { eligible: true, reason: 'eligible' };
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 /**
  * Acquire an exclusive local lockfile for `(repo, sha)` to prevent overlapping
- * sweeps on this host from duplicating work. Each owner writes a unique token
- * and only unlinks the lockfile if it still holds that token on release.
+ * sweeps on this host from duplicating work. Each lockfile records `<pid>:<token>`
+ * and a live owner's lock is never evicted even if a review runs past `staleMs`.
+ * Returns `{ release, touch }` or `null` when already locked.
  */
-export function acquireHeadLock(lockDir, repo, sha, staleMs = DEFAULT_PENDING_STALE_MS) {
+export function acquireHeadLock(
+  lockDir,
+  repo,
+  sha,
+  staleMs = DEFAULT_PENDING_STALE_MS,
+  { pid = process.pid, isAlive = isProcessAlive } = {},
+) {
   mkdirSync(lockDir, { recursive: true });
-  const key = createHash('sha256').update(`${repo}:${sha}`).digest('hex').slice(0, 24);
+  const key = createHash('sha256').update(`${String(repo).toLowerCase()}:${sha}`).digest('hex').slice(0, 24);
   const lockPath = join(lockDir, `${key}.lock`);
-  const ownerToken = randomUUID();
+  const ownerRecord = `${pid}:${randomUUID()}`;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
-        writeFileSync(fd, ownerToken, 'utf8');
+        writeFileSync(fd, ownerRecord, 'utf8');
       } catch (writeErr) {
         closeSync(fd);
         rmSync(lockPath, { force: true });
         throw writeErr;
       }
       closeSync(fd);
-      return () => {
+      const touch = () => {
         try {
-          if (readFileSync(lockPath, 'utf8') === ownerToken) {
+          if (readFileSync(lockPath, 'utf8') === ownerRecord) {
+            const now = new Date();
+            utimesSync(lockPath, now, now);
+          }
+        } catch {
+          // Ignore best-effort heartbeat errors.
+        }
+      };
+      const release = () => {
+        try {
+          if (readFileSync(lockPath, 'utf8') === ownerRecord) {
             rmSync(lockPath, { force: true });
           }
         } catch {
           // Lock already removed or replaced.
         }
       };
+      return { release, touch, lockPath };
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
       try {
+        const existingContent = readFileSync(lockPath, 'utf8').trim();
+        const existingPid = Number(existingContent.split(':')[0]);
+        if (isAlive(existingPid)) {
+          return null;
+        }
         const ageMs = Date.now() - statSync(lockPath).mtimeMs;
-        if (ageMs >= staleMs) {
+        if (ageMs >= staleMs && readFileSync(lockPath, 'utf8').trim() === existingContent) {
           rmSync(lockPath, { force: true });
           continue;
         }
@@ -250,14 +331,17 @@ export function acquireHeadLock(lockDir, repo, sha, staleMs = DEFAULT_PENDING_ST
   return null;
 }
 
-/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed if truncated or incomplete. */
+/** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed on malformed or truncated responses. */
 export async function listAllCheckRuns(gh, sha, { maxPages = 20 } = {}) {
   const all = [];
   for (let page = 1; page <= maxPages; page += 1) {
     const payload = await gh.request('GET', `/commits/${sha}/check-runs?per_page=100&page=${page}`);
-    const batch = Array.isArray(payload?.check_runs) ? payload.check_runs : [];
+    if (!payload || !Array.isArray(payload.check_runs)) {
+      throw new Error('check-runs response missing check_runs array');
+    }
+    const batch = payload.check_runs;
     all.push(...batch);
-    const total = Number(payload?.total_count);
+    const total = Number(payload.total_count);
     const hasTotal = Number.isFinite(total);
     if (batch.length < 100) {
       if (hasTotal && all.length < total) {
@@ -278,6 +362,7 @@ export async function sweepRepo({
   repo,
   token,
   verifierBotId = null,
+  verifierSlug = 'circuit-verifier',
   provider = '',
   model = '',
   effort = '',
@@ -295,10 +380,33 @@ export async function sweepRepo({
   const prs = await gh.paginate('/pulls?state=open');
   const results = [];
 
+  // Detect open non-draft PRs sharing the same head SHA across different base branches,
+  // since GitHub Commit Statuses (`verify`) are commit-scoped and cannot represent two
+  // distinct diffs on the same SHA without clobbering each other.
+  const basesByHead = new Map();
+  for (const pr of prs) {
+    if (pr?.draft || !pr?.head?.sha) continue;
+    const sha = pr.head.sha;
+    const base = String(pr?.base?.ref ?? '');
+    if (!basesByHead.has(sha)) basesByHead.set(sha, new Set());
+    basesByHead.get(sha).add(base);
+  }
+
   for (const pr of prs) {
     const head = pr?.head?.sha ?? '';
     if (pr?.draft) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'draft' });
+      continue;
+    }
+
+    if (head && (basesByHead.get(head)?.size ?? 0) > 1) {
+      results.push({
+        repo,
+        pr: pr.number,
+        head,
+        action: 'error',
+        error: 'ambiguous head SHA open against multiple base branches',
+      });
       continue;
     }
 
@@ -327,6 +435,7 @@ export async function sweepRepo({
       requireCi,
       requiredChecks,
       verifierBotId,
+      verifierSlug,
       pendingStaleMs,
     });
     if (!decision.eligible) {
@@ -338,14 +447,22 @@ export async function sweepRepo({
       continue;
     }
 
-    // Atomic local mutual exclusion prevents overlapping sweeps from double-claiming the same SHA.
-    const releaseLock = acquireHeadLock(lockDir, repo, head, pendingStaleMs);
-    if (!releaseLock) {
+    let lock;
+    try {
+      // Atomic local mutual exclusion prevents overlapping sweeps from double-claiming the same SHA.
+      lock = acquireHeadLock(lockDir, repo, head, pendingStaleMs);
+    } catch (err) {
+      results.push({ repo, pr: pr.number, head, action: 'error', error: `lock acquisition failed: ${err.message}` });
+      continue;
+    }
+    if (!lock) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'verify-pending' });
       continue;
     }
 
     let claimedPending = false;
+    const leaseMs = Math.max(5_000, Math.floor(pendingStaleMs / 3));
+    let leaseTimer = null;
     try {
       // Re-verify PR state, draft flag, head SHA, verify status, AND CI state right before claiming.
       const [currentPr, latestStatuses, latestCheckRuns] = await Promise.all([
@@ -369,6 +486,7 @@ export async function sweepRepo({
         requireCi,
         requiredChecks,
         verifierBotId,
+        verifierSlug,
         pendingStaleMs,
       });
       if (!recheck.eligible) {
@@ -376,13 +494,19 @@ export async function sweepRepo({
         continue;
       }
 
-      // Claim the head with a pending `verify` status so other hosts also see it in progress.
+      // Claim the head with a pending `verify` status so other watchers see it in progress.
       await gh.request('POST', `/statuses/${head}`, {
         state: 'pending',
         context: 'verify',
         description: 'Circuit Verifier review in progress',
       });
       claimedPending = true;
+
+      // Keep local lockfile mtime fresh while long reviews run (avoid racing GitHub statuses with verifyFn).
+      leaseTimer = setInterval(() => {
+        lock.touch();
+      }, leaseMs);
+      if (typeof leaseTimer.unref === 'function') leaseTimer.unref();
 
       const verifierEnv = {
         ...env,
@@ -418,16 +542,30 @@ export async function sweepRepo({
       });
     } catch (err) {
       if (claimedPending) {
-        // Release the `pending` claim by marking `error` so subsequent sweeps can retry cleanly.
-        await gh.request('POST', `/statuses/${head}`, {
-          state: 'error',
-          context: 'verify',
-          description: `Circuit Verifier error (retryable): ${err.message}`.slice(0, 140),
-        }).catch(() => {});
+        // Only release the `pending` claim if no terminal verdict (`success`/`failure`) was already published.
+        let shouldPostError = true;
+        try {
+          const postErrStatuses = await gh.paginate(`/commits/${head}/statuses`);
+          const currentVerify = latestTrustedVerifyStatus(postErrStatuses, verifierBotId);
+          if (currentVerify && (currentVerify.state === 'success' || currentVerify.state === 'failure')) {
+            shouldPostError = false;
+          }
+        } catch {
+          shouldPostError = false;
+        }
+        if (shouldPostError) {
+          // Never publish raw `err.message` to public GitHub commit statuses.
+          await gh.request('POST', `/statuses/${head}`, {
+            state: 'error',
+            context: 'verify',
+            description: 'Circuit Verifier error (retryable); see local watcher logs',
+          }).catch(() => {});
+        }
       }
       results.push({ repo, pr: pr.number, head, action: 'error', error: err.message });
     } finally {
-      releaseLock();
+      if (leaseTimer) clearInterval(leaseTimer);
+      lock.release();
     }
   }
   return results;
@@ -474,36 +612,48 @@ export async function runWatchVerifier(
     ? loadConfig({ cwd, configPath: discoveredConfigPath, env })
     : null;
 
-  const envVerifierBotIdRaw = env.CIRCUIT_VERIFIER_BOT_ID ? Number(env.CIRCUIT_VERIFIER_BOT_ID) : null;
-  const envVerifierBotId = Number.isSafeInteger(envVerifierBotIdRaw) && envVerifierBotIdRaw > 0
-    ? envVerifierBotIdRaw
-    : null;
+  let envVerifierBotId = null;
+  if (env.CIRCUIT_VERIFIER_BOT_ID != null && String(env.CIRCUIT_VERIFIER_BOT_ID).trim() !== '') {
+    const parsed = Number(String(env.CIRCUIT_VERIFIER_BOT_ID).trim());
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new Error(`Invalid CIRCUIT_VERIFIER_BOT_ID: ${env.CIRCUIT_VERIFIER_BOT_ID} (must be a positive integer)`);
+    }
+    envVerifierBotId = parsed;
+  }
 
   const envRepos = String(env.CIRCUIT_REPOS || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const repos = opts.repos.length
-    ? [...new Set(opts.repos)]
-    : (envRepos.length ? [...new Set(envRepos)] : (cfg?.repo ? [cfg.repo] : []));
+  const repos = dedupeReposCaseInsensitive(
+    opts.repos.length
+      ? opts.repos
+      : (envRepos.length ? envRepos : (cfg?.repo ? [cfg.repo] : [])),
+  );
   if (!repos.length) {
     throw new Error('Specify at least one repo via --repos owner/repo, CIRCUIT_REPOS, or circuit.config.json');
   }
 
   const runOneSweep = async () => {
-    const resolved = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', env, fetchImpl });
-    const token = typeof resolved === 'string' ? resolved : resolved?.token;
-    if (!token) throw new Error('Failed to resolve verifier GitHub token');
     const all = [];
     for (const repo of repos) {
+      const cfgMatchesRepo = Boolean(cfg?.repo && cfg.repo.toLowerCase() === repo.toLowerCase());
       const verifierBotId = opts.verifierBotId
         ?? envVerifierBotId
-        ?? (cfg?.repo === repo ? cfg.identities.verifierBotId : null);
+        ?? (cfgMatchesRepo ? cfg.identities.verifierBotId : null);
+      const verifierSlug = opts.verifierSlug
+        || env.CIRCUIT_VERIFIER_SLUG
+        || (cfgMatchesRepo ? cfg.identities.verifierSlug : 'circuit-verifier');
       const requiredChecks = opts.requiredChecks.length
         ? opts.requiredChecks
-        : (cfg?.repo === repo ? (cfg.queue?.requiredChecks ?? []) : []);
+        : (cfgMatchesRepo ? (cfg.queue?.requiredChecks ?? []) : []);
       try {
+        // Resolve a scoped token per repository so multi-repo sweeps across distinct installations work.
+        const resolved = env.CIRCUIT_VERIFIER_TOKEN || await resolveToken({ role: 'verifier', repo, env, fetchImpl });
+        const token = typeof resolved === 'string' ? resolved : resolved?.token;
+        if (!token) throw new Error('Failed to resolve verifier GitHub token');
         const repoResults = await sweepRepo({
           repo,
           token,
           verifierBotId,
+          verifierSlug,
           provider: opts.provider || env.CIRCUIT_VERIFIER_PROVIDER || '',
           model: opts.model || env.CIRCUIT_VERIFIER_MODEL || '',
           effort: opts.effort || env.CIRCUIT_VERIFIER_EFFORT || '',
@@ -554,12 +704,12 @@ export async function runWatchVerifier(
       console.error(`circuit watch-verifier sweep error: ${err.message}`);
     }
     if (stopped) break;
-    await new Promise((resolve) => {
-      wakeSleep = resolve;
+    await new Promise((resolvePromise) => {
+      wakeSleep = resolvePromise;
       sleepTimer = setTimeout(() => {
         sleepTimer = null;
         wakeSleep = null;
-        resolve();
+        resolvePromise();
       }, opts.intervalSeconds * 1000);
     });
   }
