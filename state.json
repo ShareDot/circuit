@@ -1,6 +1,6 @@
 {
   "version": 8,
-  "revision": 3,
+  "revision": 4,
   "radarIssue": 1,
   "claims": [
     {
@@ -58,12 +58,29 @@
       "updatedAt": "2026-12-25T06:47:46Z",
       "origin": "https://github.com/ShareDot/circuit/issues/6#issuecomment-8058830240",
       "sessionId": "antigravity-872373da"
+    },
+    {
+      "role": "builder-queue",
+      "slice": "fix-self-hosted-workflow",
+      "provider": "antigravity",
+      "account": "devbox",
+      "machine": "linux-vm",
+      "paths": [
+        ".github/workflows/circuit-merge-queue.yml"
+      ],
+      "issue": 10,
+      "branch": "agent/queue/fix-self-hosted-workflow",
+      "generation": "6b2fa12d-dbca-4f91-81a9-bd33d354fc7e",
+      "status": "active",
+      "updatedAt": "2026-12-26T17:50:23Z",
+      "origin": "https://github.com/ShareDot/circuit/issues/10#issuecomment-8099432941"
     }
   ],
   "applied": [
     "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee",
     "2b42f508-2c05-4eb3-927c-796dec8e9326",
-    "bc4fd3c2-bc34-4723-9d25-a6694b18efcb"
+    "bc4fd3c2-bc34-4723-9d25-a6694b18efcb",
+    "25e47c76-c116-491b-8a8e-e64cb1852cfc"
   ],
   "handoffs": {}
 }
