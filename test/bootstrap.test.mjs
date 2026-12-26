@@ -229,6 +229,23 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       pushUrlRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/fresh.git'")),
       true,
     );
+    assert.equal(
+      pushUrlRes.report.nextSteps.some((s) => s.includes('git commit --only -m "chore: bootstrap Circuit" -- circuit.config.json .github/workflows/circuit-*.yml')),
+      true,
+    );
+
+    // When origin has multiple push URLs where the first matches and a second targets another repo, push targets the explicit URL
+    execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'https://github.com/acme/fresh.git'], { cwd: dir });
+    execFileSync('git', ['remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/acme/mirror.git'], { cwd: dir });
+    const multiPushRes = await runBootstrap([], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
+    assert.equal(
+      multiPushRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/fresh.git'")),
+      true,
+    );
 
     await assert.rejects(
       () => runBootstrap([], {

@@ -355,19 +355,24 @@ export async function runBootstrap(
         const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
         if (/Git Repository is empty/i.test(detail)) {
           const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
-          let originRepo = '';
+          let pushUrls = [];
           try {
-            originRepo = parseGitHubRemote(exec('git', ['-C', cwd, 'remote', 'get-url', '--push', 'origin'], { cwd, env }));
+            pushUrls = exec('git', ['-C', cwd, 'remote', 'get-url', '--push', '--all', 'origin'], { cwd, env })
+              .split(/\r?\n/)
+              .map((line) => line.trim())
+              .filter(Boolean);
           } catch { /* no origin remote */ }
-          const pushTarget = originRepo && originRepo.toLowerCase() === repo.toLowerCase()
+          const originMatchesOnlyTarget = pushUrls.length > 0
+            && pushUrls.every((url) => parseGitHubRemote(url).toLowerCase() === repo.toLowerCase());
+          const pushTarget = originMatchesOnlyTarget
             ? 'origin'
             : shellQuote(`https://github.com/${repo}.git`);
           const quotedRefspec = shellQuote(`HEAD:refs/heads/${String(configObj.defaultBranch)}`);
           const quotedRepo = shellQuote(repo);
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
-            'Repository has no commits on the remote yet — commit any staged/untracked bootstrap files (skip if already committed):\n'
-            + '    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit"',
+            'Repository has no commits on the remote yet — commit only the bootstrap files (skip if already committed):\n'
+            + '    git add -- circuit.config.json .github/workflows/circuit-*.yml && git commit --only -m "chore: bootstrap Circuit" -- circuit.config.json .github/workflows/circuit-*.yml',
           );
           nextSteps.push(
             'Push your initial commit to seed the remote default branch:\n'
