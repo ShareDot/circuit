@@ -12,12 +12,14 @@ import {
 
 const HEAD_SHA = 'abcdef1234567890abcdef1234567890abcdef12';
 
-test('SYSTEM_PROMPT enforces single-round completeness, Blocking-over-Notes precedence, CI check attribution, and strict JSON verdict rules', () => {
+test('SYSTEM_PROMPT enforces single-round completeness, Blocking-over-Notes precedence, PR-scoped blockers, CI check attribution, and strict JSON verdict rules', () => {
   assert.match(SYSTEM_PROMPT, /## How to review/);
   assert.match(SYSTEM_PROMPT, /Report EVERY blocking defect you can find in this single review/);
   assert.match(SYSTEM_PROMPT, /failing CI check blocker must name the failing check/);
   assert.match(SYSTEM_PROMPT, /## Blocking vs\. Notes/);
-  assert.match(SYSTEM_PROMPT, /Blocking rules below ALWAYS override Notes/);
+  assert.match(SYSTEM_PROMPT, /defect introduced or worsened by this PR.*Blocking rules below ALWAYS override Notes/);
+  assert.match(SYSTEM_PROMPT, /Pre-existing problems this PR did not introduce or make worse stay in `notes`/);
+  assert.match(SYSTEM_PROMPT, /Changed code that contradicts an explicit claim the PR description makes about behavior introduced or modified by this PR/);
   assert.match(SYSTEM_PROMPT, /applies ONLY when an issue does not match any Blocking rule above/);
   assert.match(SYSTEM_PROMPT, /Return PASS if and only if `blockers` is empty\./);
 });
