@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  SYSTEM_PROMPT,
   buildReviewPrompt,
   formatVerdictBody,
   invokeReviewerModel,
@@ -10,6 +11,14 @@ import {
 } from '../src/verifier/review-api.mjs';
 
 const HEAD_SHA = 'abcdef1234567890abcdef1234567890abcdef12';
+
+test('SYSTEM_PROMPT enforces single-round completeness, Blocking vs Notes bar, and strict JSON verdict rules', () => {
+  assert.match(SYSTEM_PROMPT, /## How to review/);
+  assert.match(SYSTEM_PROMPT, /Report EVERY blocking defect you can find in this single review/);
+  assert.match(SYSTEM_PROMPT, /## Blocking vs\. Notes/);
+  assert.match(SYSTEM_PROMPT, /Notes \(non-blocking/);
+  assert.match(SYSTEM_PROMPT, /Return PASS if and only if `blockers` is empty\./);
+});
 
 test('buildReviewPrompt includes metadata, CI checks, and enforces maxDiffChars budget', () => {
   const prompt = buildReviewPrompt({
