@@ -267,13 +267,14 @@ function runCliSubprocess(execImpl, executable, args, options) {
   }
 }
 
-export const VALID_CLI_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+export const VALID_CODEX_CLI_EFFORTS = Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']);
+export const VALID_CLAUDE_CLI_EFFORTS = Object.freeze(['low', 'medium', 'high']);
 
-function validateCliEffort(effort) {
+function validateCliEffort(effort, allowed, provider) {
   if (!effort) return '';
   const normalized = String(effort).trim().toLowerCase();
-  if (!VALID_CLI_EFFORTS.includes(normalized)) {
-    throw new Error(`Invalid CIRCUIT_VERIFIER_EFFORT "${effort}"; expected one of: ${VALID_CLI_EFFORTS.join(', ')}`);
+  if (!allowed.includes(normalized)) {
+    throw new Error(`Invalid CIRCUIT_VERIFIER_EFFORT "${effort}" for ${provider}; expected one of: ${allowed.join(', ')}`);
   }
   return normalized;
 }
@@ -287,7 +288,7 @@ export function callCodexCli({
   env = process.env,
   execImpl = execFileSync,
 }) {
-  const safeEffort = validateCliEffort(effort);
+  const safeEffort = validateCliEffort(effort, VALID_CODEX_CLI_EFFORTS, 'codex-cli');
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-codex-'));
   try {
     const schemaPath = path.join(dir, 'schema.json');
@@ -334,7 +335,7 @@ export function callClaudeCli({
   env = process.env,
   execImpl = execFileSync,
 }) {
-  const safeEffort = validateCliEffort(effort);
+  const safeEffort = validateCliEffort(effort, VALID_CLAUDE_CLI_EFFORTS, 'claude-cli');
   const dir = mkdtempSync(path.join(tmpdir(), 'circuit-verifier-claude-'));
   try {
     const args = ['-p', '--output-format', 'text', '--tools', '', '--strict-mcp-config', '--no-session-persistence'];

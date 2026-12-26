@@ -125,6 +125,15 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     /Invalid CIRCUIT_VERIFIER_EFFORT/,
   );
 
+  await assert.rejects(
+    () => invokeReviewerModel({
+      prompt: 'review this',
+      env: { CIRCUIT_VERIFIER_PROVIDER: 'claude-cli', CIRCUIT_VERIFIER_EFFORT: 'minimal' },
+      execImpl: () => { throw new Error('should not spawn claude on unsupported effort'); },
+    }),
+    /Invalid CIRCUIT_VERIFIER_EFFORT.*claude-cli/,
+  );
+
   const agy = await invokeReviewerModel({
     prompt: 'review this',
     env: { CIRCUIT_VERIFIER_PROVIDER: 'antigravity-cli', GH_TOKEN: 'must_not_leak' },
