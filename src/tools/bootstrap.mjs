@@ -354,19 +354,27 @@ export async function runBootstrap(
       } catch (err) {
         const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
         if (/Git Repository is empty/i.test(detail)) {
-          const refspec = `HEAD:refs/heads/${String(configObj.defaultBranch)}`;
-          const quotedRefspec = `'${refspec.replace(/'/g, "'\\''")}'`;
+          const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+          let originRepo = '';
+          try {
+            originRepo = parseGitHubRemote(exec('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { cwd, env }));
+          } catch { /* no origin remote */ }
+          const pushTarget = originRepo && originRepo.toLowerCase() === repo.toLowerCase()
+            ? 'origin'
+            : shellQuote(`https://github.com/${repo}.git`);
+          const quotedRefspec = shellQuote(`HEAD:refs/heads/${String(configObj.defaultBranch)}`);
+          const quotedRepo = shellQuote(repo);
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
-            'Repository has no commits on origin yet — commit any staged/untracked bootstrap files (skip if already committed):\n'
+            'Repository has no commits on the remote yet — commit any staged/untracked bootstrap files (skip if already committed):\n'
             + '    git add circuit.config.json .github/workflows/circuit-*.yml && git commit -m "chore: bootstrap Circuit"',
           );
           nextSteps.push(
             'Push your initial commit to seed the remote default branch:\n'
-            + `    git push -u origin ${quotedRefspec}`,
+            + `    git push -u ${pushTarget} ${quotedRefspec}`,
           );
           nextSteps.push(
-            `Then finish initializing circuit/active-state:\n    GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,
+            `Then finish initializing circuit/active-state:\n    CIRCUIT_REPO=${quotedRepo} GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,
           );
         } else {
           throw err;

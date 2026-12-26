@@ -198,6 +198,25 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       quotedRes.report.nextSteps.some((s) => s.includes("git push -u origin 'HEAD:refs/heads/main;echo'\\''$HOME'")),
       true,
     );
+    assert.equal(
+      quotedRes.report.nextSteps.some((s) => s.includes("CIRCUIT_REPO='acme/fresh'") && s.includes('circuit init 1')),
+      true,
+    );
+
+    // When --repo differs from origin remote, push targets the explicit repository URL and sets CIRCUIT_REPO
+    const otherTargetRes = await runBootstrap(['--repo', 'acme/target'], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
+    assert.equal(
+      otherTargetRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/target.git'")),
+      true,
+    );
+    assert.equal(
+      otherTargetRes.report.nextSteps.some((s) => s.includes("CIRCUIT_REPO='acme/target'") && s.includes('circuit init 1')),
+      true,
+    );
 
     await assert.rejects(
       () => runBootstrap([], {
