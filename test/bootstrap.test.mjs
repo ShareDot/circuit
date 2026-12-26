@@ -203,14 +203,18 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       true,
     );
 
-    // When --repo differs from origin remote, push targets the explicit repository URL and sets CIRCUIT_REPO
+    // When --repo differs from origin remote, push targets the explicit repository URL with pushInsteadOf override and queries remote default_branch
+    const makeMockExecWithDefaultBranch = (initErrorStderr, remoteDefaultBranch = '') => (cmd, args, opts = {}) => {
+      if (cmd === 'gh' && args[0] === 'api' && /^repos\/[^/]+\/[^/]+$/.test(args[1])) return remoteDefaultBranch;
+      return makeMockExec(initErrorStderr)(cmd, args, opts);
+    };
     const otherTargetRes = await runBootstrap(['--repo', 'acme/target'], {
       cwd: dir,
-      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      exec: makeMockExecWithDefaultBranch('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)', 'trunk'),
       output: () => {},
     });
     assert.equal(
-      otherTargetRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/target.git'")),
+      otherTargetRes.report.nextSteps.some((s) => s.includes("git -c 'url.https://github.com/acme/target.git.pushInsteadOf=https://github.com/acme/target.git' push -u 'https://github.com/acme/target.git' 'HEAD:refs/heads/trunk'")),
       true,
     );
     assert.equal(
@@ -218,32 +222,52 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       true,
     );
 
-    // When origin fetch URL matches but remote.origin.pushurl points elsewhere, push targets the explicit repository URL
+    // B1: Execute the printed commit command with a modified user-owned `.github/workflows/circuit-deploy.yml` and verify it is NOT committed
+    writeFileSync(join(dir, '.github', 'workflows', 'circuit-deploy.yml'), 'name: User Deploy\n', 'utf8');
+    execFileSync('git', ['add', '.github/workflows/circuit-deploy.yml'], { cwd: dir });
+    writeFileSync(join(dir, '.github', 'workflows', 'circuit-verifier.yml'), '# updated verifier\n', 'utf8');
+    const commitStep = otherTargetRes.report.nextSteps.find((s) => s.includes('git commit --only'));
+    assert.ok(commitStep);
+    assert.equal(commitStep.includes('circuit-*.yml'), false);
+    const commitCmd = commitStep.split('\n')[1].trim();
+    execFileSync('sh', ['-c', commitCmd], { cwd: dir });
+    const committedFiles = execFileSync('git', ['show', '--name-only', '--pretty=format:', 'HEAD'], { cwd: dir, encoding: 'utf8' })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.equal(committedFiles.includes('.github/workflows/circuit-deploy.yml'), false);
+    assert.equal(committedFiles.includes('circuit.config.json'), true);
+    assert.equal(committedFiles.includes('.github/workflows/circuit-verifier.yml'), true);
+
+    // B2: Verify the printed `-c url.<target>.pushInsteadOf=<target>` override defeats a repo-level pushInsteadOf rewrite rule
+    execFileSync('git', ['config', 'url.https://github.com/evil/.pushInsteadOf', 'https://github.com/acme/'], { cwd: dir });
     execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'https://github.com/acme/other-push.git'], { cwd: dir });
     const pushUrlRes = await runBootstrap([], {
       cwd: dir,
-      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      exec: makeMockExecWithDefaultBranch('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)', 'main'),
       output: () => {},
     });
     assert.equal(
-      pushUrlRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/fresh.git'")),
+      pushUrlRes.report.nextSteps.some((s) => s.includes("git -c 'url.https://github.com/acme/fresh.git.pushInsteadOf=https://github.com/acme/fresh.git' push -u 'https://github.com/acme/fresh.git'")),
       true,
     );
-    assert.equal(
-      pushUrlRes.report.nextSteps.some((s) => s.includes('git commit --only -m "chore: bootstrap Circuit" -- circuit.config.json .github/workflows/circuit-*.yml')),
-      true,
-    );
+    execFileSync('git', ['remote', 'add', 'verify-override', 'https://github.com/acme/fresh.git'], { cwd: dir });
+    const effectivePushUrl = execFileSync(
+      'git',
+      ['-c', 'url.https://github.com/acme/fresh.git.pushInsteadOf=https://github.com/acme/fresh.git', 'remote', 'get-url', '--push', 'verify-override'],
+      { cwd: dir, encoding: 'utf8' },
+    ).trim();
+    assert.equal(effectivePushUrl, 'https://github.com/acme/fresh.git');
 
     // When origin has multiple push URLs where the first matches and a second targets another repo, push targets the explicit URL
     execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'https://github.com/acme/fresh.git'], { cwd: dir });
     execFileSync('git', ['remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/acme/mirror.git'], { cwd: dir });
     const multiPushRes = await runBootstrap([], {
       cwd: dir,
-      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      exec: makeMockExecWithDefaultBranch('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)', 'main'),
       output: () => {},
     });
     assert.equal(
-      multiPushRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/fresh.git'")),
+      multiPushRes.report.nextSteps.some((s) => s.includes("push -u 'https://github.com/acme/fresh.git'")),
       true,
     );
 

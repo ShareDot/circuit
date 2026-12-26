@@ -355,6 +355,8 @@ export async function runBootstrap(
         const detail = `${err?.message ?? ''}\n${err?.stderr ?? ''}\n${err?.stdout ?? ''}`;
         if (/Git Repository is empty/i.test(detail)) {
           const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
+          const bootstrapFiles = ['circuit.config.json', ...workflows.map((wf) => `.github/workflows/${wf}`)];
+          const quotedBootstrapFiles = bootstrapFiles.map(shellQuote).join(' ');
           let pushUrls = [];
           try {
             pushUrls = exec('git', ['-C', cwd, 'remote', 'get-url', '--push', '--all', 'origin'], { cwd, env })
@@ -364,19 +366,25 @@ export async function runBootstrap(
           } catch { /* no origin remote */ }
           const originMatchesOnlyTarget = pushUrls.length > 0
             && pushUrls.every((url) => parseGitHubRemote(url).toLowerCase() === repo.toLowerCase());
-          const pushTarget = originMatchesOnlyTarget
-            ? 'origin'
-            : shellQuote(`https://github.com/${repo}.git`);
-          const quotedRefspec = shellQuote(`HEAD:refs/heads/${String(configObj.defaultBranch)}`);
+          let targetDefaultBranch = String(configObj.defaultBranch || 'main');
+          try {
+            const remoteBranch = exec('gh', ['api', `repos/${repo}`, '--jq', '.default_branch // empty'], { cwd, env }).trim();
+            if (remoteBranch) targetDefaultBranch = remoteBranch;
+          } catch { /* fall back to local config defaultBranch */ }
+          const targetUrl = `https://github.com/${repo}.git`;
+          const quotedRefspec = shellQuote(`HEAD:refs/heads/${targetDefaultBranch}`);
+          const pushCmd = originMatchesOnlyTarget
+            ? `git push -u origin ${quotedRefspec}`
+            : `git -c ${shellQuote(`url.${targetUrl}.pushInsteadOf=${targetUrl}`)} push -u ${shellQuote(targetUrl)} ${quotedRefspec}`;
           const quotedRepo = shellQuote(repo);
           recordAction('active-state', 'circuit/active-state', 'deferred', 'empty repository; push an initial commit first');
           nextSteps.push(
             'Repository has no commits on the remote yet — commit only the bootstrap files (skip if already committed):\n'
-            + '    git add -- circuit.config.json .github/workflows/circuit-*.yml && git commit --only -m "chore: bootstrap Circuit" -- circuit.config.json .github/workflows/circuit-*.yml',
+            + `    git add -- ${quotedBootstrapFiles} && git commit --only -m "chore: bootstrap Circuit" -- ${quotedBootstrapFiles}`,
           );
           nextSteps.push(
             'Push your initial commit to seed the remote default branch:\n'
-            + `    git push -u ${pushTarget} ${quotedRefspec}`,
+            + `    ${pushCmd}`,
           );
           nextSteps.push(
             `Then finish initializing circuit/active-state:\n    CIRCUIT_REPO=${quotedRepo} GH_TOKEN="$(gh auth token)" npx github:ShareDot/circuit init ${radarIssue}`,
