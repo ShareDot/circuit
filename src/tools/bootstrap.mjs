@@ -357,7 +357,7 @@ export async function runBootstrap(
           const shellQuote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
           let originRepo = '';
           try {
-            originRepo = parseGitHubRemote(exec('git', ['-C', cwd, 'remote', 'get-url', 'origin'], { cwd, env }));
+            originRepo = parseGitHubRemote(exec('git', ['-C', cwd, 'remote', 'get-url', '--push', 'origin'], { cwd, env }));
           } catch { /* no origin remote */ }
           const pushTarget = originRepo && originRepo.toLowerCase() === repo.toLowerCase()
             ? 'origin'

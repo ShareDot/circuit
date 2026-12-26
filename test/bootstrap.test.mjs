@@ -218,6 +218,18 @@ test('runBootstrap defers active-state only for empty repository and rethrows un
       true,
     );
 
+    // When origin fetch URL matches but remote.origin.pushurl points elsewhere, push targets the explicit repository URL
+    execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'https://github.com/acme/other-push.git'], { cwd: dir });
+    const pushUrlRes = await runBootstrap([], {
+      cwd: dir,
+      exec: makeMockExec('GitHub GET git/ref/heads/circuit/active-state failed: gh: Git Repository is empty. (HTTP 409)'),
+      output: () => {},
+    });
+    assert.equal(
+      pushUrlRes.report.nextSteps.some((s) => s.includes("git push -u 'https://github.com/acme/fresh.git'")),
+      true,
+    );
+
     await assert.rejects(
       () => runBootstrap([], {
         cwd: dir,
