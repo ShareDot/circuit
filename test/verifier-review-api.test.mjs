@@ -86,7 +86,8 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     },
   });
   assert.equal(codex.provider, 'codex-cli');
-  assert.equal(codex.model, 'gpt-6.2-sol:medium');
+  assert.equal(codex.model, 'gpt-6.2-sol');
+  assert.equal(codex.effort, 'medium');
 
   const claude = await invokeReviewerModel({
     prompt: 'review this',
@@ -102,7 +103,8 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
     },
   });
   assert.equal(claude.provider, 'claude-cli');
-  assert.equal(claude.model, 'claude-opus-5-5:medium');
+  assert.equal(claude.model, 'claude-opus-5-5');
+  assert.equal(claude.effort, 'medium');
 
   // Explicit model & effort overrides pass through, while malformed effort fails closed before exec
   const codexOverride = await invokeReviewerModel({
@@ -114,7 +116,8 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       return '{"verdict":"PASS","summary":"Override OK","blockers":[],"notes":[]}';
     },
   });
-  assert.equal(codexOverride.model, 'gpt-6.3-pro:high');
+  assert.equal(codexOverride.model, 'gpt-6.3-pro');
+  assert.equal(codexOverride.effort, 'high');
 
   await assert.rejects(
     () => invokeReviewerModel({

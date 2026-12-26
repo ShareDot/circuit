@@ -319,8 +319,7 @@ export function callCodexCli({
     });
     let text = '';
     try { text = readFileSync(outPath, 'utf8'); } catch { text = String(stdout ?? ''); }
-    const label = model || 'codex-default';
-    return { text, provider: 'codex-cli', model: safeEffort ? `${label}:${safeEffort}` : label, usage: null };
+    return { text, provider: 'codex-cli', model: model || 'codex-default', effort: safeEffort || null, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -350,8 +349,7 @@ export function callClaudeCli({
       timeout: 300_000,
       maxBuffer: 8 * 1024 * 1024,
     });
-    const label = model || 'claude-default';
-    return { text: String(stdout ?? ''), provider: 'claude-cli', model: safeEffort ? `${label}:${safeEffort}` : label, usage: null };
+    return { text: String(stdout ?? ''), provider: 'claude-cli', model: model || 'claude-default', effort: safeEffort || null, usage: null };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
