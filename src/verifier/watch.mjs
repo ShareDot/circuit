@@ -13,7 +13,10 @@
  * `openai`) — no GitHub Actions self-hosted runner needed.
  */
 
-import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../config.mjs';
@@ -24,6 +27,7 @@ const VALID_PROVIDERS = ['', 'codex-cli', 'claude-cli', 'antigravity-cli', 'anth
 const FAILING_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'stale']);
 const FAILING_STATUS_STATES = new Set(['failure', 'error']);
 const MAX_INTERVAL_SECONDS = 86_400;
+const DEFAULT_PENDING_STALE_MS = 15 * 60_000;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export const USAGE = `Usage: circuit watch-verifier [options]
@@ -93,12 +97,17 @@ export function parseArgs(argv) {
   return opts;
 }
 
-/** Return a map of commit status context -> newest state (GitHub lists statuses newest-first). */
-function latestStatusesByContext(statuses) {
+/** Return a map of commit status context -> newest status entry (GitHub lists statuses newest-first). */
+function latestStatusEntriesByContext(statuses) {
   const latest = new Map();
   for (const s of Array.isArray(statuses) ? statuses : []) {
     const ctx = String(s?.context ?? '');
-    if (ctx && !latest.has(ctx)) latest.set(ctx, String(s?.state ?? '').toLowerCase());
+    if (ctx && !latest.has(ctx)) {
+      latest.set(ctx, {
+        state: String(s?.state ?? '').toLowerCase(),
+        updatedAt: s?.updated_at || s?.created_at || null,
+      });
+    }
   }
   return latest;
 }
@@ -110,13 +119,21 @@ export function classifyPrForWatch({
   checkRuns = [],
   requireCi = true,
   requiredChecks = [],
+  nowMs = Date.now(),
+  pendingStaleMs = DEFAULT_PENDING_STALE_MS,
 }) {
   if (!pr || pr.draft) return { eligible: false, reason: 'draft' };
-  const statusByCtx = latestStatusesByContext(statuses);
-  const verifyState = statusByCtx.get('verify');
+  const statusByCtx = latestStatusEntriesByContext(statuses);
+  const verifyEntry = statusByCtx.get('verify');
+  const verifyState = verifyEntry?.state;
   if (verifyState === 'pending') {
-    return { eligible: false, reason: 'verify-pending', state: 'pending' };
+    const updatedMs = verifyEntry?.updatedAt ? Date.parse(verifyEntry.updatedAt) : NaN;
+    const isStale = Number.isFinite(updatedMs) && (nowMs - updatedMs) >= pendingStaleMs;
+    if (!isStale) {
+      return { eligible: false, reason: 'verify-pending', state: 'pending' };
+    }
   }
+  // `error` indicates a prior transient verifier failure and remains eligible for retry.
   if (verifyState === 'success' || verifyState === 'failure') {
     return { eligible: false, reason: 'already-verified', state: verifyState };
   }
@@ -131,7 +148,7 @@ export function classifyPrForWatch({
     });
     const ciStatusStates = [...statusByCtx.entries()]
       .filter(([ctx]) => ctx !== 'verify')
-      .map(([, state]) => state);
+      .map(([, entry]) => entry.state);
 
     if (ciRuns.length === 0 && ciStatusStates.length === 0) {
       return { eligible: false, reason: 'ci-missing' };
@@ -158,6 +175,33 @@ export function classifyPrForWatch({
     }
   }
   return { eligible: true, reason: 'eligible' };
+}
+
+/** Acquire an exclusive local lockfile for `(repo, sha)` to prevent overlapping sweeps from duplicating work. */
+function acquireHeadLock(lockDir, repo, sha, staleMs = DEFAULT_PENDING_STALE_MS) {
+  mkdirSync(lockDir, { recursive: true });
+  const key = createHash('sha256').update(`${repo}:${sha}`).digest('hex').slice(0, 24);
+  const lockPath = join(lockDir, `${key}.lock`);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      closeSync(fd);
+      return () => { rmSync(lockPath, { force: true }); };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+        if (ageMs >= staleMs) {
+          rmSync(lockPath, { force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /** Fetch all pages of GitHub Check Runs for a commit SHA, failing closed if truncated or incomplete. */
@@ -194,6 +238,8 @@ export async function sweepRepo({
   requireCi = true,
   requiredChecks = [],
   dryRun = false,
+  lockDir = join(tmpdir(), 'circuit-watch-verifier-locks'),
+  pendingStaleMs = DEFAULT_PENDING_STALE_MS,
   env = process.env,
   fetchImpl = fetch,
   execImpl,
@@ -228,7 +274,7 @@ export async function sweepRepo({
       continue;
     }
 
-    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi, requiredChecks });
+    const decision = classifyPrForWatch({ pr, statuses, checkRuns, requireCi, requiredChecks, pendingStaleMs });
     if (!decision.eligible) {
       results.push({ repo, pr: pr.number, head, action: 'skipped', reason: decision.reason });
       continue;
@@ -238,19 +284,23 @@ export async function sweepRepo({
       continue;
     }
 
+    // Atomic local mutual exclusion prevents overlapping sweeps from double-claiming the same SHA.
+    const releaseLock = acquireHeadLock(lockDir, repo, head, pendingStaleMs);
+    if (!releaseLock) {
+      results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'verify-pending' });
+      continue;
+    }
+
+    let claimedPending = false;
     try {
-      // Re-verify PR state, draft flag, head SHA, and verify status right before claiming
-      // so overlapping sweeps or concurrent pushes cannot launch duplicate reviews.
-      const [currentPr, latestStatuses] = await Promise.all([
+      // Re-verify PR state, draft flag, head SHA, verify status, AND CI state right before claiming.
+      const [currentPr, latestStatuses, latestCheckRuns] = await Promise.all([
         gh.request('GET', `/pulls/${pr.number}`),
         gh.paginate(`/commits/${head}/statuses`),
+        requireCi ? listAllCheckRuns(gh, head) : Promise.resolve([]),
       ]);
       if (currentPr?.state && String(currentPr.state).toLowerCase() !== 'open') {
         results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'closed' });
-        continue;
-      }
-      if (currentPr?.draft) {
-        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'draft' });
         continue;
       }
       const currentHead = currentPr?.head?.sha ?? '';
@@ -258,22 +308,26 @@ export async function sweepRepo({
         results.push({ repo, pr: pr.number, head: currentHead, action: 'skipped', reason: 'head-changed' });
         continue;
       }
-      const latestVerifyState = latestStatusesByContext(latestStatuses).get('verify');
-      if (latestVerifyState === 'pending') {
-        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'verify-pending' });
-        continue;
-      }
-      if (latestVerifyState === 'success' || latestVerifyState === 'failure') {
-        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: 'already-verified' });
+      const recheck = classifyPrForWatch({
+        pr: currentPr || pr,
+        statuses: latestStatuses,
+        checkRuns: latestCheckRuns,
+        requireCi,
+        requiredChecks,
+        pendingStaleMs,
+      });
+      if (!recheck.eligible) {
+        results.push({ repo, pr: pr.number, head, action: 'skipped', reason: recheck.reason });
         continue;
       }
 
-      // Claim the head with a pending `verify` status to deter overlapping sweeps.
+      // Claim the head with a pending `verify` status so other hosts also see it in progress.
       await gh.request('POST', `/statuses/${head}`, {
         state: 'pending',
         context: 'verify',
         description: 'Circuit Verifier review in progress',
       });
+      claimedPending = true;
 
       const verifierEnv = {
         ...env,
@@ -308,7 +362,17 @@ export async function sweepRepo({
         reviewer: `${reviewerProvider}/${reviewerModel}`,
       });
     } catch (err) {
+      if (claimedPending) {
+        // Release the `pending` claim by marking `error` so subsequent sweeps can retry cleanly.
+        await gh.request('POST', `/statuses/${head}`, {
+          state: 'error',
+          context: 'verify',
+          description: `Circuit Verifier error (retryable): ${err.message}`.slice(0, 140),
+        }).catch(() => {});
+      }
       results.push({ repo, pr: pr.number, head, action: 'error', error: err.message });
+    } finally {
+      releaseLock();
     }
   }
   return results;

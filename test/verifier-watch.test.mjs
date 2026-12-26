@@ -291,3 +291,124 @@ test('runWatchVerifier isolates repository failures so subsequent repos still ru
   assert.equal(parsed.results.find((r) => r.repo === 'acme/broken').action, 'error');
   assert.equal(parsed.results.find((r) => r.repo === 'acme/healthy' && r.pr === 7).action, 'verified');
 });
+
+test('watch-verifier recovers from verifier throw via verify:error, retries stale pending, prevents concurrent double-runs, and rechecks CI before claiming', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const lockDir = mkdtempSync(join(tmpdir(), 'circuit-watch-test-locks-'));
+  try {
+    // 1. Stale verify:pending and verify:error are both retryable
+    const pr = { number: 1, draft: false, head: { sha: 'a'.repeat(40) } };
+    assert.equal(
+      classifyPrForWatch({
+        pr,
+        statuses: [{ context: 'verify', state: 'pending', updated_at: '2026-12-20T00:00:00Z' }],
+        checkRuns: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+        nowMs: Date.parse('2026-12-20T01:00:00Z'),
+      }).eligible,
+      true,
+    );
+    assert.equal(
+      classifyPrForWatch({
+        pr,
+        statuses: [{ context: 'verify', state: 'error', updated_at: '2026-12-20T00:59:00Z' }],
+        checkRuns: [{ name: 'test', status: 'completed', conclusion: 'success' }],
+        nowMs: Date.parse('2026-12-20T01:00:00Z'),
+      }).eligible,
+      true,
+    );
+
+    // 2. Verifier throw posts verify:error so the very next sweep retries and succeeds
+    let statusHistory = [];
+    let attempt = 0;
+    const retryFetch = async (url, init = {}) => {
+      if (init.method === 'POST' && url.includes('/statuses/')) {
+        statusHistory = [JSON.parse(init.body), ...statusHistory];
+        return { ok: true, status: 201, json: async () => ({}) };
+      }
+      if (url.includes('/pulls?state=open')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ number: 10, draft: false, head: { sha: 'a'.repeat(40) } }] };
+      }
+      if (url.includes('/statuses')) return { ok: true, status: 200, headers: new Headers(), json: async () => statusHistory };
+      if (url.includes('/check-runs')) {
+        return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] }) };
+      }
+      if (url.endsWith('/pulls/10')) return { ok: true, status: 200, json: async () => ({ number: 10, state: 'open', draft: false, head: { sha: 'a'.repeat(40) } }) };
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const retryVerify = async ({ prNumber, expectedHead }) => {
+      attempt += 1;
+      if (attempt === 1) throw new Error('ETIMEDOUT');
+      statusHistory = [{ context: 'verify', state: 'success' }, ...statusHistory];
+      return { prNumber, headSha: expectedHead, round: 1, result: { verdict: 'PASS' }, provider: 'codex-cli', model: 'gpt-6.2-sol:medium' };
+    };
+    const first = await sweepRepo({ repo: 'acme/retry', token: 't', lockDir, fetchImpl: retryFetch, verifyFn: retryVerify });
+    assert.equal(first[0].action, 'error');
+    assert.equal(statusHistory[0].state, 'error');
+    const second = await sweepRepo({ repo: 'acme/retry', token: 't', lockDir, fetchImpl: retryFetch, verifyFn: retryVerify });
+    assert.equal(second[0].action, 'verified');
+    assert.equal(attempt, 2);
+
+    // 3. Two simultaneous overlapping sweeps over an unclaimed SHA invoke verifyFn strictly once
+    let concurrentCalls = 0;
+    const concurrentFetch = async (url, init = {}) => {
+      if (init.method === 'POST' && url.includes('/statuses/')) return { ok: true, status: 201, json: async () => ({}) };
+      if (url.includes('/pulls?state=open')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ number: 11, draft: false, head: { sha: 'b'.repeat(40) } }] };
+      }
+      if (url.includes('/statuses')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+      if (url.includes('/check-runs')) {
+        return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [{ name: 'test', status: 'completed', conclusion: 'success' }] }) };
+      }
+      if (url.endsWith('/pulls/11')) return { ok: true, status: 200, json: async () => ({ number: 11, state: 'open', draft: false, head: { sha: 'b'.repeat(40) } }) };
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const slowVerify = async ({ prNumber, expectedHead }) => {
+      concurrentCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      return { prNumber, headSha: expectedHead, round: 1, result: { verdict: 'PASS' }, provider: 'codex-cli', model: 'gpt-6.2-sol:medium' };
+    };
+    const [r1, r2] = await Promise.all([
+      sweepRepo({ repo: 'acme/race', token: 't', lockDir, fetchImpl: concurrentFetch, verifyFn: slowVerify }),
+      sweepRepo({ repo: 'acme/race', token: 't', lockDir, fetchImpl: concurrentFetch, verifyFn: slowVerify }),
+    ]);
+    assert.equal(concurrentCalls, 1);
+    const actions = [r1[0].action, r2[0].action].sort();
+    assert.deepEqual(actions, ['skipped', 'verified']);
+
+    // 4. CI turning pending between initial check and pre-claim recheck aborts before posting pending
+    let checkRunCalls = 0;
+    let postedPending = false;
+    const ciFlapFetch = async (url, init = {}) => {
+      if (init.method === 'POST' && url.includes('/statuses/')) {
+        postedPending = true;
+        return { ok: true, status: 201, json: async () => ({}) };
+      }
+      if (url.includes('/pulls?state=open')) {
+        return { ok: true, status: 200, headers: new Headers(), json: async () => [{ number: 12, draft: false, head: { sha: 'c'.repeat(40) } }] };
+      }
+      if (url.includes('/statuses')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+      if (url.includes('/check-runs')) {
+        checkRunCalls += 1;
+        const run = checkRunCalls === 1
+          ? { name: 'test', status: 'completed', conclusion: 'success' }
+          : { name: 'test', status: 'in_progress', conclusion: null };
+        return { ok: true, status: 200, json: async () => ({ total_count: 1, check_runs: [run] }) };
+      }
+      if (url.endsWith('/pulls/12')) return { ok: true, status: 200, json: async () => ({ number: 12, state: 'open', draft: false, head: { sha: 'c'.repeat(40) } }) };
+      throw new Error(`unexpected fetch ${url}`);
+    };
+    const flapRes = await sweepRepo({
+      repo: 'acme/flap',
+      token: 't',
+      lockDir,
+      fetchImpl: ciFlapFetch,
+      verifyFn: async () => { throw new Error('must not invoke verifyFn when CI turned pending'); },
+    });
+    assert.equal(flapRes[0].reason, 'ci-pending');
+    assert.equal(postedPending, false);
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+});
