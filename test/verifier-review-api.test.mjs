@@ -78,11 +78,16 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       assert.equal(args[0], 'exec');
       assert.equal(args.includes('--ignore-user-config'), true);
       assert.equal(args.includes('--sandbox'), true);
+      assert.equal(args.includes('approval_policy="never"'), true);
+      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.2-sol');
+      assert.equal(args.includes('model_reasoning_effort="medium"'), true);
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Codex CLI OK","blockers":[],"notes":[]}';
     },
   });
   assert.equal(codex.provider, 'codex-cli');
+  assert.equal(codex.model, 'gpt-6.2-sol');
+  assert.equal(codex.effort, 'medium');
 
   const claude = await invokeReviewerModel({
     prompt: 'review this',
@@ -91,11 +96,46 @@ test('invokeReviewerModel routes to Anthropic, OpenAI, codex-cli, or claude-cli 
       assert.equal(cmd.endsWith('claude'), true);
       assert.equal(args[0], '-p');
       assert.equal(args.includes('--tools'), true);
+      assert.equal(args[args.indexOf('--model') + 1], 'claude-opus-5-5');
+      assert.equal(args[args.indexOf('--effort') + 1], 'medium');
       assert.equal('GH_TOKEN' in opts.env, false);
       return '{"verdict":"PASS","summary":"Claude CLI OK","blockers":[],"notes":[]}';
     },
   });
   assert.equal(claude.provider, 'claude-cli');
+  assert.equal(claude.model, 'claude-opus-5-5');
+  assert.equal(claude.effort, 'medium');
+
+  // Explicit model & effort overrides pass through, while malformed effort fails closed before exec
+  const codexOverride = await invokeReviewerModel({
+    prompt: 'review this',
+    env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', CIRCUIT_VERIFIER_MODEL: 'gpt-6.3-pro', CIRCUIT_VERIFIER_EFFORT: 'high' },
+    execImpl: (_cmd, args) => {
+      assert.equal(args[args.indexOf('--model') + 1], 'gpt-6.3-pro');
+      assert.equal(args.includes('model_reasoning_effort="high"'), true);
+      return '{"verdict":"PASS","summary":"Override OK","blockers":[],"notes":[]}';
+    },
+  });
+  assert.equal(codexOverride.model, 'gpt-6.3-pro');
+  assert.equal(codexOverride.effort, 'high');
+
+  await assert.rejects(
+    () => invokeReviewerModel({
+      prompt: 'review this',
+      env: { CIRCUIT_VERIFIER_PROVIDER: 'codex-cli', CIRCUIT_VERIFIER_EFFORT: 'medium"bad' },
+      execImpl: () => { throw new Error('should not spawn codex on malformed effort'); },
+    }),
+    /Invalid CIRCUIT_VERIFIER_EFFORT/,
+  );
+
+  await assert.rejects(
+    () => invokeReviewerModel({
+      prompt: 'review this',
+      env: { CIRCUIT_VERIFIER_PROVIDER: 'claude-cli', CIRCUIT_VERIFIER_EFFORT: 'minimal' },
+      execImpl: () => { throw new Error('should not spawn claude on unsupported effort'); },
+    }),
+    /Invalid CIRCUIT_VERIFIER_EFFORT.*claude-cli/,
+  );
 
   const agy = await invokeReviewerModel({
     prompt: 'review this',
