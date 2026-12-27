@@ -67,9 +67,24 @@ export function createGitHubClient({ token, repo, apiBase = process.env.GITHUB_A
   if (!token) throw new Error('GitHub token is required for Verifier API calls');
   if (!repo) throw new Error('Repository (owner/repo) is required for Verifier API calls');
 
+  async function fetchWithRetry(url, init) {
+    let lastErr;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await fetchImpl(url, init);
+      } catch (err) {
+        lastErr = err;
+        const isTransientNetwork = err instanceof TypeError || /fetch failed|ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET/i.test(String(err?.message ?? ''));
+        if (!isTransientNetwork || attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
   async function request(method, endpoint, body) {
     const url = endpoint.startsWith('https:') ? endpoint : `${apiBase}/repos/${repo}${endpoint}`;
-    const res = await fetchImpl(url, {
+    const res = await fetchWithRetry(url, {
       method,
       headers: {
         authorization: `Bearer ${token}`,
@@ -91,7 +106,7 @@ export function createGitHubClient({ token, repo, apiBase = process.env.GITHUB_A
     let next = `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=100`;
     while (next) {
       const url = next.startsWith('https:') ? next : `${apiBase}/repos/${repo}${next}`;
-      const res = await fetchImpl(url, {
+      const res = await fetchWithRetry(url, {
         headers: {
           authorization: `Bearer ${token}`,
           accept: 'application/vnd.github+json',
@@ -482,13 +497,11 @@ export function formatVerdictBody({ prNumber, headSha, round, result, provider, 
   return `${lines.join('\n')}\n`;
 }
 
-/** Return true if a PR originates from a fork (or a deleted fork repository). */
+/** Return true if a PR originates from a fork or lacks verified same-repository head metadata (fail closed). */
 export function isForkPullRequest(pr, repo = '') {
-  if (!pr || !pr.head || !Object.hasOwn(pr.head, 'repo')) return false;
-  if (pr.head.repo === null) return true;
-  const headRepo = String(pr.head.repo?.full_name ?? '').trim().toLowerCase();
-  const baseRepo = String(pr.base?.repo?.full_name || repo || '').trim().toLowerCase();
-  if (!headRepo || !baseRepo) return false;
+  const headRepo = String(pr?.head?.repo?.full_name ?? '').trim().toLowerCase();
+  const baseRepo = String(pr?.base?.repo?.full_name || repo || '').trim().toLowerCase();
+  if (!headRepo || !baseRepo) return true;
   return headRepo !== baseRepo;
 }
 
@@ -496,11 +509,41 @@ export function isForkPullRequest(pr, repo = '') {
 export function resolveMaxRounds(maxRounds = null, env = process.env) {
   const raw = maxRounds ?? env?.CIRCUIT_VERIFIER_MAX_ROUNDS;
   if (raw == null || String(raw).trim() === '') return DEFAULT_MAX_ROUNDS;
-  const parsed = Number(String(raw).trim());
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw <= 0) {
+      throw new Error(`Invalid CIRCUIT_VERIFIER_MAX_ROUNDS: ${raw} (must be a positive integer)`);
+    }
+    return raw;
+  }
+  const text = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(text)) {
+    throw new Error(`Invalid CIRCUIT_VERIFIER_MAX_ROUNDS: ${raw} (must be a positive integer)`);
+  }
+  const parsed = Number(text);
   if (!Number.isSafeInteger(parsed) || parsed <= 0) {
     throw new Error(`Invalid CIRCUIT_VERIFIER_MAX_ROUNDS: ${raw} (must be a positive integer)`);
   }
   return parsed;
+}
+
+const inFlightVerifications = new Map();
+const SYNTHETIC_CAP_REVIEWER = 'circuit-verifier/round-cap';
+
+async function withPrLock(key, fn) {
+  const prev = inFlightVerifications.get(key) ?? Promise.resolve();
+  let release;
+  const current = new Promise((r) => { release = r; });
+  const tail = prev.then(() => current, () => current);
+  inFlightVerifications.set(key, tail);
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (inFlightVerifications.get(key) === tail) {
+      inFlightVerifications.delete(key);
+    }
+  }
 }
 
 /** End-to-end isolated PR verification flow. */
@@ -516,99 +559,123 @@ export async function verifyPullRequest({
   dryRun = false,
 }) {
   const effectiveMaxRounds = resolveMaxRounds(maxRounds, env);
-  const effectiveAllowForks = allowForks !== null
-    ? Boolean(allowForks)
-    : /^(1|true|yes)$/i.test(String(env.CIRCUIT_VERIFIER_ALLOW_FORKS ?? '').trim());
-
-  const gh = createGitHubClient({ token, repo, fetchImpl });
-  const pr = await gh.request('GET', `/pulls/${prNumber}`);
-  const headSha = pr.head?.sha;
-  if (!headSha) throw new Error(`PR #${prNumber} is missing head.sha`);
-
-  // Skip fork PRs by default so unauthenticated fork PRs on public repos cannot
-  // spend LLM keys or prompt-inject a `verify:success` verdict.
-  if (isForkPullRequest(pr, repo) && !effectiveAllowForks) {
-    const body = `VERIFY #${prNumber} ${headSha.slice(0, 7)}: SKIPPED (fork PR; requires maintainer dispatch or CIRCUIT_VERIFIER_ALLOW_FORKS=1)\n`;
-    return { prNumber, headSha, round: 0, skipped: true, reason: 'fork-pr', result: null, body, provider: null, model: null };
-  }
-
-  const [files, checkRunsRes, comments, reviews] = await Promise.all([
-    gh.paginate(`/pulls/${prNumber}/files`),
-    gh.request('GET', `/commits/${headSha}/check-runs`).catch(() => ({ check_runs: [] })),
-    gh.paginate(`/issues/${prNumber}/comments`).catch(() => []),
-    gh.paginate(`/pulls/${prNumber}/reviews`).catch(() => []),
-  ]);
-
-  const seenVerdicts = new Set();
-  for (const entry of [...reviews, ...comments]) {
-    if (verifierBotId != null && entry?.user?.id !== verifierBotId) continue;
-    for (const v of verdictsIn(prNumber, [entry?.body ?? ''])) {
-      if (v.verdict === 'INCOMPLETE') continue;
-      seenVerdicts.add(`${v.head}:${v.verdict}:${String(entry?.body ?? '').trim()}`);
+  let effectiveAllowForks;
+  if (allowForks !== null) {
+    if (typeof allowForks !== 'boolean') {
+      throw new Error('allowForks must be a boolean');
     }
-  }
-  const round = seenVerdicts.size + 1;
-
-  let result;
-  let provider;
-  let model;
-  if (round > effectiveMaxRounds) {
-    provider = 'circuit-verifier';
-    model = 'round-cap';
-    result = {
-      verdict: 'FAIL',
-      summary: `Verifier round cap reached (${seenVerdicts.size}/${effectiveMaxRounds}); human decision required before further automated review.`,
-      blockers: [
-        `PR #${prNumber} reached the Verifier round cap (${effectiveMaxRounds} rounds). Escalate to a human reviewer or explicitly raise CIRCUIT_VERIFIER_MAX_ROUNDS.`,
-      ],
-      notes: [],
-    };
+    effectiveAllowForks = allowForks;
   } else {
-    const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
-    const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
-    result = parseVerdictJson(modelOut.text);
-    provider = modelOut.provider;
-    model = modelOut.model;
+    effectiveAllowForks = /^(1|true|yes)$/i.test(String(env.CIRCUIT_VERIFIER_ALLOW_FORKS ?? '').trim());
   }
 
-  const body = formatVerdictBody({
-    prNumber,
-    headSha,
-    round,
-    result,
-    provider,
-    model,
+  const lockKey = `${String(repo).toLowerCase()}#${prNumber}`;
+  return withPrLock(lockKey, async () => {
+    const gh = createGitHubClient({ token, repo, fetchImpl });
+    const pr = await gh.request('GET', `/pulls/${prNumber}`);
+    const headSha = pr.head?.sha;
+    if (!headSha) throw new Error(`PR #${prNumber} is missing head.sha`);
+
+    // Skip fork PRs (and PRs lacking verified same-repo head metadata) by default so
+    // unauthenticated fork PRs on public repos cannot spend LLM keys or prompt-inject a `verify:success`.
+    if (isForkPullRequest(pr, repo) && !effectiveAllowForks) {
+      const body = `VERIFY #${prNumber} ${headSha.slice(0, 7)}: SKIPPED (fork PR; requires maintainer dispatch or CIRCUIT_VERIFIER_ALLOW_FORKS=1)\n`;
+      return { prNumber, headSha, round: 0, skipped: true, reason: 'fork-pr', result: null, body, provider: null, model: null };
+    }
+
+    const [files, checkRunsRes, comments, reviews] = await Promise.all([
+      gh.paginate(`/pulls/${prNumber}/files`),
+      gh.request('GET', `/commits/${headSha}/check-runs`).catch(() => ({ check_runs: [] })),
+      gh.paginate(`/issues/${prNumber}/comments`).catch(() => []),
+      gh.paginate(`/pulls/${prNumber}/reviews`).catch(() => []),
+    ]);
+
+    const seenVerdicts = new Set();
+    for (const entry of [...reviews, ...comments]) {
+      if (verifierBotId != null && entry?.user?.id !== verifierBotId) continue;
+      const rawBody = String(entry?.body ?? '');
+      // Synthetic round-cap FAIL verdicts do not consume a model review round, so raising
+      // CIRCUIT_VERIFIER_MAX_ROUNDS immediately grants the additional model review(s).
+      if (rawBody.includes(`reviewer: ${SYNTHETIC_CAP_REVIEWER}`)) continue;
+      for (const v of verdictsIn(prNumber, [rawBody])) {
+        if (v.verdict === 'INCOMPLETE') continue;
+        seenVerdicts.add(`${v.head}:${v.verdict}:${rawBody.trim()}`);
+      }
+    }
+    const round = seenVerdicts.size + 1;
+
+    let result;
+    let provider;
+    let model;
+    if (round > effectiveMaxRounds) {
+      provider = 'circuit-verifier';
+      model = 'round-cap';
+      result = {
+        verdict: 'FAIL',
+        summary: `Verifier round cap reached (${seenVerdicts.size}/${effectiveMaxRounds}); human decision required before further automated review.`,
+        blockers: [
+          `PR #${prNumber} reached the Verifier round cap (${effectiveMaxRounds} rounds). Escalate to a human reviewer or explicitly raise CIRCUIT_VERIFIER_MAX_ROUNDS.`,
+        ],
+        notes: [],
+      };
+    } else {
+      const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
+      const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
+      provider = modelOut.provider;
+      model = modelOut.model;
+      try {
+        result = parseVerdictJson(modelOut.text);
+      } catch (parseErr) {
+        // Record a fail-closed verdict so malformed model output consumes a round against the cap
+        // rather than allowing unbounded uncounted retries.
+        result = {
+          verdict: 'FAIL',
+          summary: 'Verifier failed closed because the reviewer model returned invalid verdict JSON.',
+          blockers: [`Verifier model output failed JSON validation: ${parseErr.message}`],
+          notes: [],
+        };
+      }
+    }
+
+    const body = formatVerdictBody({
+      prNumber,
+      headSha,
+      round,
+      result,
+      provider,
+      model,
+    });
+
+    if (!dryRun) {
+      // 1. Commit status (`verify`) — the authoritative gate read by merge-queue.
+      await gh.request('POST', `/statuses/${headSha}`, {
+        state: result.verdict === 'PASS' ? 'success' : 'failure',
+        context: 'verify',
+        description: result.summary.slice(0, 140),
+      });
+
+      // 2. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the canonical VERIFY header (single timeline entry).
+      await gh.request('POST', `/pulls/${prNumber}/reviews`, {
+        commit_id: headSha,
+        event: result.verdict === 'PASS' ? 'APPROVE' : 'REQUEST_CHANGES',
+        body,
+      });
+
+      // 3. Completed check run (`verifier`) for GitHub UI visibility.
+      await gh.request('POST', '/check-runs', {
+        name: 'verifier',
+        head_sha: headSha,
+        status: 'completed',
+        conclusion: result.verdict === 'PASS' ? 'success' : 'failure',
+        output: {
+          title: `VERIFY #${prNumber} ${headSha.slice(0, 7)}: ${result.verdict}`,
+          summary: body,
+        },
+      }).catch(() => null);
+    }
+
+    return { prNumber, headSha, round, skipped: false, result, body, provider, model };
   });
-
-  if (!dryRun) {
-    // 1. Commit status (`verify`) — the authoritative gate read by merge-queue.
-    await gh.request('POST', `/statuses/${headSha}`, {
-      state: result.verdict === 'PASS' ? 'success' : 'failure',
-      context: 'verify',
-      description: result.summary.slice(0, 140),
-    });
-
-    // 2. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the canonical VERIFY header (single timeline entry).
-    await gh.request('POST', `/pulls/${prNumber}/reviews`, {
-      commit_id: headSha,
-      event: result.verdict === 'PASS' ? 'APPROVE' : 'REQUEST_CHANGES',
-      body,
-    });
-
-    // 3. Completed check run (`verifier`) for GitHub UI visibility.
-    await gh.request('POST', '/check-runs', {
-      name: 'verifier',
-      head_sha: headSha,
-      status: 'completed',
-      conclusion: result.verdict === 'PASS' ? 'success' : 'failure',
-      output: {
-        title: `VERIFY #${prNumber} ${headSha.slice(0, 7)}: ${result.verdict}`,
-        summary: body,
-      },
-    }).catch(() => null);
-  }
-
-  return { prNumber, headSha, round, skipped: false, result, body, provider, model };
 }
 
 async function main() {

@@ -63,6 +63,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: circuit-verifier-${{ github.repository }}-${{ inputs.pr_number }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
