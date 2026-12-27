@@ -67,7 +67,7 @@ export function createGitHubClient({ token, repo, apiBase = process.env.GITHUB_A
   if (!token) throw new Error('GitHub token is required for Verifier API calls');
   if (!repo) throw new Error('Repository (owner/repo) is required for Verifier API calls');
 
-  async function fetchWithRetry(url, init) {
+  async function fetchGetWithRetry(url, init) {
     let lastErr;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
@@ -84,16 +84,20 @@ export function createGitHubClient({ token, repo, apiBase = process.env.GITHUB_A
 
   async function request(method, endpoint, body) {
     const url = endpoint.startsWith('https:') ? endpoint : `${apiBase}/repos/${repo}${endpoint}`;
-    const res = await fetchWithRetry(url, {
+    const isRead = String(method).toUpperCase() === 'GET';
+    const init = {
       method,
       headers: {
         authorization: `Bearer ${token}`,
         accept: 'application/vnd.github+json',
         'content-type': 'application/json',
         'user-agent': 'circuit-verifier-actions',
+        // Avoid reusing idle keep-alive sockets across long blocking CLI subprocess runs.
+        connection: 'close',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-    });
+    };
+    const res = isRead ? await fetchGetWithRetry(url, init) : await fetchImpl(url, init);
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       throw new Error(`GitHub ${method} ${endpoint}: HTTP ${res.status}${detail ? ` — ${detail.slice(0, 200)}` : ''}`);
@@ -106,11 +110,12 @@ export function createGitHubClient({ token, repo, apiBase = process.env.GITHUB_A
     let next = `${endpoint}${endpoint.includes('?') ? '&' : '?'}per_page=100`;
     while (next) {
       const url = next.startsWith('https:') ? next : `${apiBase}/repos/${repo}${next}`;
-      const res = await fetchWithRetry(url, {
+      const res = await fetchGetWithRetry(url, {
         headers: {
           authorization: `Bearer ${token}`,
           accept: 'application/vnd.github+json',
           'user-agent': 'circuit-verifier-actions',
+          connection: 'close',
         },
       });
       if (!res.ok) throw new Error(`GitHub GET ${endpoint}: HTTP ${res.status}`);
@@ -527,7 +532,7 @@ export function resolveMaxRounds(maxRounds = null, env = process.env) {
 }
 
 const inFlightVerifications = new Map();
-const SYNTHETIC_CAP_REVIEWER = 'circuit-verifier/round-cap';
+const SYNTHETIC_CAP_HEADER_RE = /^VERIFY #\d+ [0-9a-f]{7,40}: FAIL\r?\nhead: [0-9a-f]{40}; round: \d+; reviewer: circuit-verifier\/round-cap(?:\r?\n|$)/;
 
 async function withPrLock(key, fn) {
   const prev = inFlightVerifications.get(key) ?? Promise.resolve();
@@ -566,7 +571,10 @@ export async function verifyPullRequest({
     }
     effectiveAllowForks = allowForks;
   } else {
-    effectiveAllowForks = /^(1|true|yes)$/i.test(String(env.CIRCUIT_VERIFIER_ALLOW_FORKS ?? '').trim());
+    effectiveAllowForks = String(env.CIRCUIT_VERIFIER_ALLOW_FORKS ?? '').trim() === '1';
+  }
+  if (!dryRun && (!Number.isSafeInteger(verifierBotId) || verifierBotId <= 0)) {
+    throw new Error('verifierBotId is required in live mode so round-cap history cannot be spoofed by untrusted commenters');
   }
 
   const lockKey = `${String(repo).toLowerCase()}#${prNumber}`;
@@ -583,23 +591,22 @@ export async function verifyPullRequest({
       return { prNumber, headSha, round: 0, skipped: true, reason: 'fork-pr', result: null, body, provider: null, model: null };
     }
 
-    const [files, checkRunsRes, comments, reviews] = await Promise.all([
-      gh.paginate(`/pulls/${prNumber}/files`),
-      gh.request('GET', `/commits/${headSha}/check-runs`).catch(() => ({ check_runs: [] })),
-      gh.paginate(`/issues/${prNumber}/comments`).catch(() => []),
-      gh.paginate(`/pulls/${prNumber}/reviews`).catch(() => []),
+    // Fail closed if verdict history cannot be read so transient 503s never bypass the round cap.
+    const [comments, reviews] = await Promise.all([
+      gh.paginate(`/issues/${prNumber}/comments`),
+      gh.paginate(`/pulls/${prNumber}/reviews`),
     ]);
 
     const seenVerdicts = new Set();
     for (const entry of [...reviews, ...comments]) {
       if (verifierBotId != null && entry?.user?.id !== verifierBotId) continue;
-      const rawBody = String(entry?.body ?? '');
-      // Synthetic round-cap FAIL verdicts do not consume a model review round, so raising
-      // CIRCUIT_VERIFIER_MAX_ROUNDS immediately grants the additional model review(s).
-      if (rawBody.includes(`reviewer: ${SYNTHETIC_CAP_REVIEWER}`)) continue;
+      const rawBody = String(entry?.body ?? '').trim();
+      // Exclude ONLY canonical synthetic round-cap verdicts (anchored at the header, not quoted prose)
+      // so raising CIRCUIT_VERIFIER_MAX_ROUNDS immediately grants the additional model review(s).
+      if (SYNTHETIC_CAP_HEADER_RE.test(rawBody)) continue;
       for (const v of verdictsIn(prNumber, [rawBody])) {
         if (v.verdict === 'INCOMPLETE') continue;
-        seenVerdicts.add(`${v.head}:${v.verdict}:${rawBody.trim()}`);
+        seenVerdicts.add(`${v.head}:${v.verdict}:${rawBody}`);
       }
     }
     const round = seenVerdicts.size + 1;
@@ -608,6 +615,8 @@ export async function verifyPullRequest({
     let provider;
     let model;
     if (round > effectiveMaxRounds) {
+      // Enforce the round cap BEFORE fetching PR files/check-runs so an over-cap PR still fails closed
+      // even if the files endpoint is unavailable.
       provider = 'circuit-verifier';
       model = 'round-cap';
       result = {
@@ -619,6 +628,10 @@ export async function verifyPullRequest({
         notes: [],
       };
     } else {
+      const [files, checkRunsRes] = await Promise.all([
+        gh.paginate(`/pulls/${prNumber}/files`),
+        gh.request('GET', `/commits/${headSha}/check-runs`).catch(() => ({ check_runs: [] })),
+      ]);
       const prompt = buildReviewPrompt({ pr, files, checkRuns: checkRunsRes.check_runs ?? [] });
       const modelOut = await invokeReviewerModel({ prompt, env, fetchImpl });
       provider = modelOut.provider;
@@ -647,18 +660,19 @@ export async function verifyPullRequest({
     });
 
     if (!dryRun) {
-      // 1. Commit status (`verify`) — the authoritative gate read by merge-queue.
-      await gh.request('POST', `/statuses/${headSha}`, {
-        state: result.verdict === 'PASS' ? 'success' : 'failure',
-        context: 'verify',
-        description: result.summary.slice(0, 140),
-      });
-
-      // 2. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the canonical VERIFY header (single timeline entry).
+      // 1. PR review (`APPROVE` or `REQUEST_CHANGES`) carrying the canonical VERIFY header — published first
+      //    so round accounting is persisted even if a subsequent status write fails.
       await gh.request('POST', `/pulls/${prNumber}/reviews`, {
         commit_id: headSha,
         event: result.verdict === 'PASS' ? 'APPROVE' : 'REQUEST_CHANGES',
         body,
+      });
+
+      // 2. Commit status (`verify`) — the authoritative gate read by merge-queue.
+      await gh.request('POST', `/statuses/${headSha}`, {
+        state: result.verdict === 'PASS' ? 'success' : 'failure',
+        context: 'verify',
+        description: result.summary.slice(0, 140),
       });
 
       // 3. Completed check run (`verifier`) for GitHub UI visibility.

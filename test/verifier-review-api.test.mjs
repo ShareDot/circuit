@@ -295,6 +295,7 @@ test('isForkPullRequest and verifyPullRequest fail closed on missing/fork head r
     repo: 'acme/app',
     prNumber: 99,
     token: 'ghs_test',
+    verifierBotId: 42,
     env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
     fetchImpl: forkFetch,
   });
@@ -303,40 +304,74 @@ test('isForkPullRequest and verifyPullRequest fail closed on missing/fork head r
   assert.equal(llmCalled, false);
   assert.equal(writes.length, 0);
 
+  // B8: undocumented CIRCUIT_VERIFIER_ALLOW_FORKS=true or yes must NOT opt in
+  const stillSkipped = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 99,
+    token: 'ghs_test',
+    verifierBotId: 42,
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test', CIRCUIT_VERIFIER_ALLOW_FORKS: 'true' },
+    fetchImpl: forkFetch,
+  });
+  assert.equal(stillSkipped.skipped, true);
+  assert.equal(llmCalled, false);
+
   const allowed = await verifyPullRequest({
     repo: 'acme/app',
     prNumber: 99,
     token: 'ghs_test',
+    verifierBotId: 42,
     env: { ANTHROPIC_API_KEY: 'sk-ant-test', CIRCUIT_VERIFIER_ALLOW_FORKS: '1' },
     fetchImpl: forkFetch,
   });
   assert.equal(allowed.skipped, false);
   assert.equal(allowed.result.verdict, 'PASS');
   assert.equal(llmCalled, true);
+
+  // B6: live mode without verifierBotId fails closed
+  await assert.rejects(
+    () => verifyPullRequest({
+      repo: 'acme/app',
+      prNumber: 99,
+      token: 'ghs_test',
+      verifierBotId: null,
+      env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+      fetchImpl: forkFetch,
+    }),
+    /verifierBotId is required in live mode/,
+  );
 });
 
-test('resolveMaxRounds (B6), concurrency serialization (B3), parse-failure accounting (B4), synthetic-cap exclusion (B5), credit errors (N1), and transient fetch retry', async () => {
+test('resolveMaxRounds, concurrency, parse-failure accounting, header-anchored synthetic cap, fail-closed history, over-cap files 503, GET-only retry, and credit errors', async () => {
   assert.equal(resolveMaxRounds(null, {}), DEFAULT_MAX_ROUNDS);
   assert.equal(resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '3' }), 3);
   assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '0' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
   assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: 'abc' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
-  // B6: fractional string that Number() rounds to integer must be rejected
   assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '5.0000000000000001' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
   assert.throws(() => resolveMaxRounds(null, { CIRCUIT_VERIFIER_MAX_ROUNDS: '1e2' }), /Invalid CIRCUIT_VERIFIER_MAX_ROUNDS/);
 
-  // B3 + B4 + B5 + transient fetch retry in a stateful mock PR #55
+  // B5: genuine bot review quoting `reviewer: circuit-verifier/round-cap` in prose MUST still count as round 1
   const reviewHistory = [
-    { user: { id: 42 }, body: 'VERIFY #55 1111111: FAIL\nhead: 1111111111111111111111111111111111111111; round: 1; reviewer: anthropic/claude' },
+    {
+      user: { id: 42 },
+      body: 'VERIFY #55 1111111: FAIL\nhead: 1111111111111111111111111111111111111111; round: 1; reviewer: anthropic/claude\n\n### Blockers\n- Quotes reviewer: circuit-verifier/round-cap in prose.',
+    },
   ];
   let llmCalls = 0;
-  let statusFailuresRemaining = 1; // Exercise transient `fetch failed` retry on POST /statuses
+  let getFailuresRemaining = 1; // B2: exercise transient `fetch failed` retry on GET
+  let filesUnavailable = false; // B7: exercise /files 503 when already over cap
+  let reviewsUnavailable = false; // B3: exercise fail-closed history read
   let modelPayload = 'not valid json';
+  const postHeaders = [];
 
   const statefulFetch = async (url, init = {}) => {
     const method = init.method || 'GET';
-    if (method === 'POST' && url.includes('/statuses/') && statusFailuresRemaining > 0) {
-      statusFailuresRemaining -= 1;
+    if (method === 'GET' && url.endsWith('/pulls/55') && getFailuresRemaining > 0) {
+      getFailuresRemaining -= 1;
       throw new TypeError('fetch failed');
+    }
+    if (method === 'POST' && url.includes('api.github.com')) {
+      postHeaders.push(init.headers?.connection);
     }
     if (method === 'POST' && url.endsWith('/pulls/55/reviews')) {
       const parsed = JSON.parse(init.body);
@@ -361,22 +396,37 @@ test('resolveMaxRounds (B6), concurrency serialization (B3), parse-failure accou
         }),
       };
     }
-    if (url.includes('/files')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    if (url.includes('/files')) {
+      if (filesUnavailable) return { ok: false, status: 503, text: async () => 'files unavailable' };
+      return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
+    }
     if (url.includes('/check-runs')) return { ok: true, status: 200, json: async () => ({ check_runs: [] }) };
     if (url.includes('/comments')) return { ok: true, status: 200, headers: new Headers(), json: async () => [] };
-    if (url.includes('/reviews')) return { ok: true, status: 200, headers: new Headers(), json: async () => [...reviewHistory] };
+    if (url.includes('/reviews')) {
+      if (reviewsUnavailable) return { ok: false, status: 503, text: async () => 'reviews unavailable' };
+      return { ok: true, status: 200, headers: new Headers(), json: async () => [...reviewHistory] };
+    }
     return { ok: true, status: 201, json: async () => ({ id: 1 }) };
   };
 
-  // B3 + B4: Two concurrent calls with 1 prior verdict and cap=2:
-  // - Call 1 runs as round 2, gets invalid JSON, records fail-closed FAIL (consuming round 2), and retries transient fetch failure cleanly.
-  // - Call 2 waits for Call 1, sees 2 recorded verdicts, hits cap=2 without calling the LLM, and records synthetic round-cap FAIL.
+  // B3: 503 on reviews fails closed instead of treating history as empty
+  reviewsUnavailable = true;
+  await assert.rejects(
+    () => verifyPullRequest({ repo: 'acme/app', prNumber: 55, token: 'ghs_test', verifierBotId: 42, maxRounds: 2, env: { ANTHROPIC_API_KEY: 'sk-ant-test' }, fetchImpl: statefulFetch }),
+    /HTTP 503/,
+  );
+  reviewsUnavailable = false;
+
+  // B3 + B4 + B5: Two concurrent calls with 1 prior verdict (quoting synthetic reviewer in prose) and cap=2:
+  // - Call 1 runs as round 2, gets invalid JSON, records fail-closed FAIL (consuming round 2).
+  // - Call 2 waits for Call 1, sees 2 recorded verdicts, hits cap=2 without calling the LLM, even if /files is 503.
   const [first, second] = await Promise.all([
     verifyPullRequest({ repo: 'acme/app', prNumber: 55, token: 'ghs_test', verifierBotId: 42, maxRounds: 2, env: { ANTHROPIC_API_KEY: 'sk-ant-test' }, fetchImpl: statefulFetch }),
     verifyPullRequest({ repo: 'acme/app', prNumber: 55, token: 'ghs_test', verifierBotId: 42, maxRounds: 2, env: { ANTHROPIC_API_KEY: 'sk-ant-test' }, fetchImpl: statefulFetch }),
   ]);
   assert.equal(llmCalls, 1);
-  assert.equal(statusFailuresRemaining, 0);
+  assert.equal(getFailuresRemaining, 0);
+  assert.equal(postHeaders.every((h) => h === 'close'), true);
   assert.equal(first.round, 2);
   assert.equal(first.result.verdict, 'FAIL');
   assert.match(first.result.summary, /invalid verdict JSON/);
@@ -384,6 +434,21 @@ test('resolveMaxRounds (B6), concurrency serialization (B3), parse-failure accou
   assert.equal(second.provider, 'circuit-verifier');
   assert.equal(second.model, 'round-cap');
   assert.match(second.result.summary, /round cap reached/i);
+
+  // B7: Over-cap PR still publishes round-cap FAIL even when /files returns 503
+  filesUnavailable = true;
+  const overCapWithFiles503 = await verifyPullRequest({
+    repo: 'acme/app',
+    prNumber: 55,
+    token: 'ghs_test',
+    verifierBotId: 42,
+    maxRounds: 2,
+    env: { ANTHROPIC_API_KEY: 'sk-ant-test' },
+    fetchImpl: statefulFetch,
+  });
+  assert.equal(overCapWithFiles503.result.verdict, 'FAIL');
+  assert.equal(llmCalls, 1);
+  filesUnavailable = false;
 
   // B5: Raising cap from 2 -> 3 ignores the synthetic round-cap FAIL and allows round 3 to invoke the LLM and PASS!
   modelPayload = '{"verdict":"PASS","summary":"Fixed.","blockers":[],"notes":[]}';
