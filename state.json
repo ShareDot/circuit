@@ -1,32 +1,8 @@
 {
   "version": 8,
-  "revision": 9,
+  "revision": 10,
   "radarIssue": 1,
-  "claims": [
-    {
-      "role": "builder-security",
-      "slice": "slice1-hardening",
-      "provider": "antigravity",
-      "account": "devbox",
-      "machine": "linux-vm",
-      "paths": [
-        ".github/workflows/circuit-merge-queue.yml",
-        ".github/workflows/circuit-delivery.yml",
-        ".github/workflows/circuit-verifier.yml",
-        ".github/workflows/merge-queue.yml",
-        ".github/workflows/delivery-record.yml",
-        ".github/workflows/verifier.yml",
-        "src/verifier/review-api.mjs",
-        "test/verifier-review-api.test.mjs"
-      ],
-      "issue": 12,
-      "branch": "agent/security/slice1-hardening",
-      "generation": "d455bba2-c582-438f-b093-cc0e31c01353",
-      "status": "active",
-      "updatedAt": "2026-12-26T18:19:54Z",
-      "origin": "https://github.com/ShareDot/circuit/issues/12#issuecomment-8100043759"
-    }
-  ],
+  "claims": [],
   "applied": [
     "072a9eda-4f0c-4dcc-b5f7-5c55d53bffee",
     "2b42f508-2c05-4eb3-927c-796dec8e9326",
@@ -36,7 +12,8 @@
     "2fd3988c-206a-4587-9c90-aca72325b6b8",
     "b9f35e58-9649-4578-b0e9-129a6b47b2ef",
     "26a282d8-2a81-4dc9-9a35-1f4eb7917952",
-    "732773f0-6a16-4c77-940b-d5383fa3efff"
+    "732773f0-6a16-4c77-940b-d5383fa3efff",
+    "299a67f6-d827-4bc6-be95-5638e8dadd18"
   ],
   "handoffs": {}
 }
